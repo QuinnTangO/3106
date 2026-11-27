@@ -9,6 +9,13 @@
 
 ## 总规则（适用于所有写入类功能）
 
+0. **启动安全门控（3.2.13 起）**：身份键（Artwork/ProductType/BoardConfig/CPUType）
+   在 release 中不可写；灵动岛/AOD/Apple Intelligence/Liquid Glass/台前调度等启动期
+   能力位默认拒绝“从关闭改为开启”，只允许关闭或保持原生值，且仅在已验证机型矩阵内
+   放行启用。字段编辑器对 ModelNumber 等身份键只读；Hex/Plist 编辑器禁止写系统组与
+   MobileGestalt/配置描述文件 plist。最坏情况仍可能因跨版本或未验证写入导致设备
+   无法开机，届时只能通过 DFU / 恢复模式还原，备份中心无法在无法开机的设备上使用。
+
 1. **每次修改前自动备份**：所有写入走 `VerifiedFileWriter`（原位写入保
    inode + 回读哈希校验 + 失败回滚），写入前由 `BackupCenter` 抓取独立快照。
    备份 tab 可随时点击恢复。

@@ -315,6 +315,13 @@ struct PlistEditorView: View {
 
     private func save() {
         guard let document else { return }
+        if let reason = FileEditSafetyPolicy.blockedReason(for: path) {
+            notice = PlistNotice(
+                title: language.text("plist.error_title"),
+                message: language.text(reason)
+            )
+            return
+        }
         isWorking = true
         let path = path
         DispatchQueue.global(qos: .userInitiated).async {

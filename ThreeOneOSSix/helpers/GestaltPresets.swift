@@ -191,6 +191,7 @@ enum GestaltPresetError: Error, Equatable {
     case unsupportedValueType(key: String)
     case factoryBaselineProtected(key: String)
     case preserveOnly(key: String)
+    case blockedByBootSafety(key: String)
 }
 
 extension GestaltPresetError: LocalizedError {
@@ -204,6 +205,7 @@ extension GestaltPresetError: LocalizedError {
         case .factoryBaselineProtected: return "gestalt.presets.factory_protected"
         case .unsupportedValueType: return "gestalt.error.value"
         case .preserveOnly: return "gestalt.presets.preserve_only"
+        case .blockedByBootSafety: return "gestalt.presets.boot_blocked"
         }
     }
 }
@@ -253,7 +255,8 @@ enum GestaltCacheDataBridge {
     ) -> Bool {
         guard let index = context.layout.slotIndex(forKey: key),
               index >= 0,
-              index * 8 < data.count else { return false }
+              index * 8 < data.count,
+              context.layout.validateSingleBooleanSlot(index, in: data) else { return false }
         data[index * 8] = value ? 1 : 0
         return true
     }
@@ -383,6 +386,24 @@ enum GestaltPresetEngine {
                 let hasSlot = GestaltCacheDataBridge.hasSlot(key, in: cacheDataContext)
                 guard inCacheExtra || hasSlot else {
                     throw GestaltPresetError.keyNotInOriginalCache(key: key)
+                }
+                // Boot-safety gate: identity keys are refused, and a capability
+                // bit may only be newly enabled on a verified machine. The
+                // check runs on the same locked snapshot used for the write.
+                let currentValue: Bool?
+                if let existing = cacheExtra[key] as? NSNumber {
+                    currentValue = existing.boolValue
+                } else {
+                    currentValue = GestaltCacheDataBridge.value(key, in: cacheDataContext)
+                }
+                if case .deny = GestaltBootSafetyPolicy.decide(
+                    key: key,
+                    machine: gestaltDeviceMachine(),
+                    osMajor: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                    currentValue: currentValue,
+                    requested: enabled
+                ) {
+                    throw GestaltPresetError.blockedByBootSafety(key: key)
                 }
                 if hasSlot && !inCacheExtra {
                     guard let context = cacheDataContext, var data = cacheData else {
@@ -525,6 +546,9 @@ enum GestaltPresetEngine {
                 throw GestaltPresetError.missingCacheExtra
             }
             for key in preset.keys {
+                guard !GestaltBootSafetyPolicy.isProtectedFieldKey(key) else {
+                    throw GestaltPresetError.blockedByBootSafety(key: key)
+                }
                 cacheExtra.removeValue(forKey: key)
                 GestaltBaselineStore.shared.clearBaseline(fullKey: "CacheExtra.\(key)")
             }
@@ -652,7 +676,8 @@ enum GestaltPlistIO {
             data,
             to: URL(fileURLWithPath: path),
             feature: .gestalt,
-            reason: reason
+            reason: reason,
+            atomicReplace: true
         )
     }
 }

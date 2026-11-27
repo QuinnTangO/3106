@@ -32,6 +32,7 @@ enum GestaltRegionError: Error, Equatable {
     case experimentalNotEligible
     case unknownPreset
     case factoryBaselineConflict
+    case blockedByBootSafety(key: String)
 }
 
 struct GestaltSiriModel: Identifiable, Equatable {
@@ -249,7 +250,18 @@ enum GestaltRegionService {
                 legacyRegionInfo: GestaltKeys.legacyRegionInfo
             )
             extra[GestaltKeys.modelNumber] = nativeModel.regulatory
-            if extra[GestaltKeys.aiCapability] != nil {
+            if let aiFlag = extra[GestaltKeys.aiCapability] as? NSNumber {
+                if case .deny = GestaltBootSafetyPolicy.decide(
+                    key: GestaltKeys.aiCapability,
+                    machine: machine,
+                    osMajor: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                    currentValue: aiFlag.boolValue,
+                    requested: true
+                ) {
+                    throw GestaltRegionError.blockedByBootSafety(
+                        key: GestaltKeys.aiCapability
+                    )
+                }
                 extra[GestaltKeys.aiCapability] = NSNumber(value: true)
             }
             root["CacheExtra"] = extra
@@ -325,8 +337,15 @@ enum GestaltRegionService {
                 GestaltKeys.boardConfig,
                 GestaltKeys.cpuType,
                 GestaltKeys.siriMode,
-            ] where extra[identityKey] == nil {
-                throw GestaltRegionError.missingRegionFields
+            ] {
+                guard extra[identityKey] != nil else {
+                    throw GestaltRegionError.missingRegionFields
+                }
+                guard case .allow = GestaltBootSafetyPolicy.decideValueWrite(
+                    key: identityKey
+                ) else {
+                    throw GestaltRegionError.blockedByBootSafety(key: identityKey)
+                }
             }
             // Erosion-CN v0.8.5: Audio Intelligence ships FALSE everywhere;
             // setting a factory-false AI slot to true breaks the photos
@@ -386,6 +405,7 @@ extension GestaltRegionError: LocalizedError {
         case .experimentalNotEligible: return "gestalt.region.error.not_eligible"
         case .factoryBaselineConflict: return "gestalt.region.error.factory_baseline"
         case .unknownPreset: return "gestalt.error.value"
+        case .blockedByBootSafety: return "gestalt.region.error.boot_blocked"
         }
     }
 }

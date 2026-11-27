@@ -22,6 +22,7 @@ enum SupervisedModeService {
         case invalidPlist
         case notAConfigurationProfile
         case notFakeResidue
+        case notGenuineEnrollment
 
         var errorDescription: String? {
             switch self {
@@ -30,6 +31,7 @@ enum SupervisedModeService {
             case .invalidPlist: return "supervised.error.invalid"
             case .notAConfigurationProfile: return "supervised.error.not_profile"
             case .notFakeResidue: return "supervised.error.not_residue"
+            case .notGenuineEnrollment: return "supervised.error.not_genuine"
             }
         }
     }
@@ -112,6 +114,15 @@ enum SupervisedModeService {
             throw SupervisedError.unavailable
         }
         var root = try readRoot()
+        if supervised {
+            // Enabling supervision on a plist that carries no MDM marker
+            // leaves a "fake supervision" residue: Setup Assistant can loop
+            // on it (or 403 after an OTA). Only a genuine enrollment may be
+            // toggled on; disabling stays available as recovery.
+            guard Self.genuineMDMKeys.contains(where: { root[$0] != nil }) else {
+                throw SupervisedError.notGenuineEnrollment
+            }
+        }
         root[supervisedKey] = NSNumber(value: supervised)
 
         let directory = containerPath

@@ -17,6 +17,7 @@ struct GestaltFieldEditorView: View {
     @State private var showImporter = false
     @State private var hasLoaded = false
     @State private var importSummary: ImportSummary?
+    @State private var pendingRemoval: GestaltFieldEntry?
 
     private static let plistType = UTType(filenameExtension: "plist") ?? .data
 
@@ -30,6 +31,24 @@ struct GestaltFieldEditorView: View {
             text: .init(get: { searchText }, set: { searchText = $0 }),
             placement: .navigationBarDrawer(displayMode: .always)
         )
+        .confirmationDialog(
+            language.text("gestalt.field.remove"),
+            isPresented: Binding(
+                get: { pendingRemoval != nil },
+                set: { if !$0 { pendingRemoval = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(language.text("gestalt.field.remove"), role: .destructive) {
+                if let entry = pendingRemoval {
+                    pendingRemoval = nil
+                    removeEntry(entry)
+                }
+            }
+            Button(language.text("common.cancel"), role: .cancel) {
+                pendingRemoval = nil
+            }
+        }
         .navigationTitle(language.text("gestalt.field.title"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -150,7 +169,7 @@ struct GestaltFieldEditorView: View {
                 }
                 .contextMenu {
                     Button(role: .destructive) {
-                        removeEntry(entry)
+                        pendingRemoval = entry
                     } label: {
                         Label(language.text("gestalt.field.remove"), systemImage: "trash")
                     }
@@ -206,6 +225,12 @@ struct GestaltFieldEditorView: View {
 
     private func saveEntry(key: String, kindText: String, text: String) {
         guard let kind = GestaltValueKind(rawValue: kindText) else { return }
+        guard !GestaltBootSafetyPolicy.isProtectedFieldKey(key) else {
+            activeAlert = .message(language.errorText(
+                GestaltPresetError.blockedByBootSafety(key: key)
+            ))
+            return
+        }
         isBusy = true
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -236,6 +261,12 @@ struct GestaltFieldEditorView: View {
     }
 
     private func removeEntry(_ entry: GestaltFieldEntry) {
+        guard !GestaltBootSafetyPolicy.isProtectedFieldKey(entry.key) else {
+            activeAlert = .message(language.errorText(
+                GestaltPresetError.blockedByBootSafety(key: entry.key)
+            ))
+            return
+        }
         isBusy = true
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -317,6 +348,21 @@ struct GestaltFieldEditorView: View {
                 // a stale root between our read and the verified write.
                 let merged = try GestaltPlistIO.withExclusiveAccess {
                     let snapshot = try GestaltPlistIO.readRootWithFormat()
+                    // Import is a patch, not an identity write. A protected
+                    // key may only pass through when it is byte-for-byte
+                    // identical to the current value; otherwise a backup from
+                    // another state could overwrite ProductType / BoardConfig
+                    // / CPU and re-open the boot-loop path.
+                    let currentExtra =
+                        snapshot.root["CacheExtra"] as? [String: Any] ?? [:]
+                    let importedExtra = imported["CacheExtra"] as? [String: Any] ?? [:]
+                    for (key, value) in importedExtra
+                    where GestaltBootSafetyPolicy.isProtectedFieldKey(key) {
+                        guard let current = currentExtra[key],
+                              GestaltEditPolicy.exactlyEqual(current, value) else {
+                            throw GestaltPresetError.blockedByBootSafety(key: key)
+                        }
+                    }
                     let result = try GestaltPlistMerge.mergingFieldImport(
                         current: snapshot.root, imported: imported
                     )

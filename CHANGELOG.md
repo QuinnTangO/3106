@@ -4,6 +4,23 @@ All notable user-facing changes are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **MobileGestalt 启动安全门控**：新增 `GestaltBootSafetyPolicy` 纯策略层。身份键（Artwork/ProductType/BoardConfig/CPUType）在 release 中一律拒绝写入；灵动岛、AOD、Apple Intelligence、Liquid Glass、台前调度等启动期能力位默认拒绝“从关闭改为开启”，只允许关闭或保持原生值；仅在已验证机型矩阵内才放行启用。策略层同时接入预设引擎、区域/实验模式与字段编辑器，macOS 策略测试覆盖 619 项。
+- **CacheData 槽位有效性校验**：写入前调用 `validateSingleBooleanSlot`，无效槽位不再静默成功；UI 不会再显示“已开启”但实际未写入。
+- **恢复原厂兼容校验**：`restoreOriginal` 在写盘前校验备份 plist 的 `CacheUUID` 与 `CacheData` 长度；OTA 后跨系统版本的整文件备份会被拒绝，避免把过期缓存写回导致开机失败。
+- **MG 缓存原子写**：新增 `VerifiedFileWriter.write(atomicReplace:)` / `BackupCenter.writeDataAtomically`，MobileGestalt 写入改为同目录临时文件 + fsync + rename；进程中途被杀不会留下半写 plist。无法保留原文件属主时自动回退原位写。
+- **字段编辑器保护**：`ProductType` / `BoardConfig` / `CPUType` / `ModelNumber` / Artwork 容器不可编辑或删除；其他键删除前增加二次确认；字段 plist 导入只有在受保护键与当前值完全一致时才放行。
+- **旁路与监管护栏**：Hex/Plist 编辑器禁止写 `Shared/SystemGroup`、MobileGestalt/CloudConfiguration/SharedDeviceConfiguration plist 及系统路径；监管模式仅在文件已含 MDM 注册键时允许开启。旧的 `MobileGestaltService.apply` / `applyArtworkSubtype` 写入入口在 release 中硬禁用（Debug 保留）。
+- **风险文案**：四语（`zh-Hans` / `en` / `vi` / `ko`）共 1747 键；显示/设备/iPad/高级/智能类最坏情况补充“可能无法开机，需要 DFU/恢复模式”。
+
+### Verification
+
+- `bash Tests/run_policy_tests.sh`：619 项通过（含启动安全策略、恢复兼容、旁路路径守卫）。
+- `bash Tests/run_sandbox_static_tests.sh`：通过。
+- Release `xcodebuild`（iOS 27.1 SDK，无签名）通过。
+- 真机验证：未执行（需按真机分阶段清单在 18.5 / 27.2.1 上验证只读、安全写与能力位往返）。
+
 ## [3.2.12 (40)] - 2026-11-27
 
 ### Added

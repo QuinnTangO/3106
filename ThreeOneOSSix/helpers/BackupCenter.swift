@@ -656,6 +656,90 @@ final class BackupCenter {
         }
     }
 
+    /// Atomic sibling of `writeDataInPlace` for boot-critical system files
+    /// (the MobileGestalt cache). Writes a temp file in the same directory,
+    /// fsyncs it, then rename()s it over the target so an interruption can
+    /// never leave a half-written plist on disk. Mode and ownership are copied
+    /// from the existing file; when the process cannot preserve ownership
+    /// (non-root over a root-owned file) it falls back to the in-place path
+    /// rather than silently changing the owner.
+    func writeDataAtomically(_ data: Data, to target: URL) throws {
+        let path = target.standardizedFileURL.path
+        var existing = stat()
+        guard lstat(path, &existing) == 0 else {
+            try writeDataInPlace(data, to: target)
+            return
+        }
+        guard (existing.st_mode & S_IFMT) == S_IFREG else {
+            throw BackupError.targetNotRegularFile(path)
+        }
+
+        let directoryURL = target.deletingLastPathComponent()
+        let tempPath = directoryURL.appendingPathComponent(
+            ".3106-\(target.lastPathComponent)-\(UUID().uuidString).tmp"
+        ).path
+        var renamed = false
+        defer {
+            if !renamed { _ = unlink(tempPath) }
+        }
+
+        let mode = existing.st_mode & 0o777
+        let descriptor = open(
+            tempPath,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            mode
+        )
+        guard descriptor >= 0 else {
+            // The directory may be readable but not writable for this process.
+            // In-place writes still work through an existing writable file, so
+            // preserve the old behavior instead of failing the feature.
+            if errno == EACCES || errno == EPERM {
+                try writeDataInPlace(data, to: target)
+                return
+            }
+            throw BackupError.writeFailed("open temp \(tempPath) errno \(errno)")
+        }
+        defer { close(descriptor) }
+
+        do {
+            try writeAll(data, to: descriptor)
+            _ = fchmod(descriptor, mode)
+            _ = fchown(descriptor, existing.st_uid, existing.st_gid)
+            guard fsync(descriptor) == 0 else {
+                throw BackupError.writeFailed("fsync temp errno \(errno)")
+            }
+            var opened = stat()
+            let ownershipPreserved = fstat(descriptor, &opened) == 0
+                && opened.st_uid == existing.st_uid
+                && opened.st_gid == existing.st_gid
+            guard ownershipPreserved else {
+                try writeDataInPlace(data, to: target)
+                return
+            }
+            guard rename(tempPath, path) == 0 else {
+                if errno == EACCES || errno == EPERM || errno == EXDEV {
+                    // Some system-group directories allow writing the existing
+                    // file but not creating/renaming siblings. Fall back rather
+                    // than failing the feature; the journal still covers a
+                    // crash during the in-place pass.
+                    try writeDataInPlace(data, to: target)
+                    return
+                }
+                throw BackupError.writeFailed("rename errno \(errno)")
+            }
+            renamed = true
+            let directoryFD = open(directoryURL.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            if directoryFD >= 0 {
+                _ = fsync(directoryFD)
+                close(directoryFD)
+            }
+        } catch let error as BackupError {
+            throw error
+        } catch {
+            throw BackupError.writeFailed(error.localizedDescription)
+        }
+    }
+
     private func writeAll(_ data: Data, to descriptor: Int32) throws {
         var offset = 0
         try data.withUnsafeBytes { raw in
@@ -853,7 +937,8 @@ enum VerifiedFileWriter {
         reason: String,
         containerPath: String? = nil,
         bundleID: String? = nil,
-        center: BackupCenter = .shared
+        center: BackupCenter = .shared,
+        atomicReplace: Bool = false
     ) throws -> BackupRecord? {
         let targetPath = target.standardizedFileURL.path
         var info = stat()
@@ -889,7 +974,11 @@ enum VerifiedFileWriter {
         }
 
         do {
-            try center.writeDataInPlace(data, to: target)
+            if atomicReplace {
+                try center.writeDataAtomically(data, to: target)
+            } else {
+                try center.writeDataInPlace(data, to: target)
+            }
             let written = try center.hashFile(target)
             let expected = BackupCenter.hashData(data)
             guard written == expected else {

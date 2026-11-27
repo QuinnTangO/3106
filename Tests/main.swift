@@ -2496,6 +2496,142 @@ expect(AdLockSentinel.containsLockedDirectory(inSubtree: adSentinelRoot.path),
         "a nested sentinel protects the whole subtree")
 try? FileManager.default.removeItem(at: adSentinelRoot)
 
+// MARK: - Gestalt boot safety (spec 07-00)
+
+expect(GestaltBootSafetyPolicy.classify(GestaltBootSafetyPolicy.IdentityKey.productType) == .identity,
+       "product type is an identity key")
+expect(GestaltBootSafetyPolicy.classify(GestaltBootSafetyPolicy.IdentityKey.artwork) == .identity,
+       "artwork container is an identity key")
+expect(GestaltBootSafetyPolicy.classify(GestaltBootSafetyPolicy.CapabilityKey.dynamicIsland) == .bootCapability,
+       "dynamic island is a boot capability")
+expect(GestaltBootSafetyPolicy.classify("UIParallaxCapability") == .runtime,
+       "a harmless cache key stays runtime")
+
+for key in GestaltBootSafetyPolicy.IdentityKey.bootCritical {
+    expect(GestaltBootSafetyPolicy.decide(
+        key: key, machine: "iPhone16,1", osMajor: 27,
+        currentValue: true, requested: false
+    ) == .deny(.identityKey), "boot identity key \(key) is never writable")
+}
+for key in GestaltBootSafetyPolicy.IdentityKey.all {
+    expect(GestaltBootSafetyPolicy.isProtectedFieldKey(key),
+           "field editor protects identity key \(key)")
+}
+
+// Capability direction rules.
+expect(GestaltBootSafetyPolicy.decide(
+    key: GestaltBootSafetyPolicy.CapabilityKey.dynamicIsland,
+    machine: "iPhone12,1", osMajor: 18, currentValue: false, requested: true
+) == .deny(.unverifiedCapability),
+       "enabling dynamic island on an unsupported phone is refused")
+expect(GestaltBootSafetyPolicy.decide(
+    key: GestaltBootSafetyPolicy.CapabilityKey.dynamicIsland,
+    machine: "iPhone16,1", osMajor: 18, currentValue: false, requested: true
+) == .allow,
+       "enabling dynamic island on a native phone is allowed")
+expect(GestaltBootSafetyPolicy.decide(
+    key: GestaltBootSafetyPolicy.CapabilityKey.aod,
+    machine: "iPhone16,1", osMajor: 27, currentValue: true, requested: false
+) == .allow,
+       "turning AOD off is always allowed (recovery)")
+expect(GestaltBootSafetyPolicy.decide(
+    key: GestaltBootSafetyPolicy.CapabilityKey.aod,
+    machine: "iPhone16,1", osMajor: 27, currentValue: true, requested: true
+) == .allow,
+       "leaving a native capability on is a no-op")
+expect(GestaltBootSafetyPolicy.decide(
+    key: GestaltBootSafetyPolicy.CapabilityKey.aod,
+    machine: "iPhone12,1", osMajor: 18, currentValue: false, requested: true
+) == .deny(.unverifiedCapability),
+       "enabling AOD on an unsupported phone is refused")
+expect(GestaltBootSafetyPolicy.decide(
+    key: GestaltBootSafetyPolicy.CapabilityKey.appIntelligence,
+    machine: "iPhone16,1", osMajor: 18, currentValue: false, requested: true
+) == .allow,
+       "native AI hardware may enable the AI slot")
+expect(GestaltBootSafetyPolicy.decide(
+    key: GestaltBootSafetyPolicy.CapabilityKey.appIntelligence,
+    machine: "iPhone14,7", osMajor: 18, currentValue: false, requested: true
+) == .deny(.unverifiedCapability),
+       "non-AI hardware may not enable the AI slot")
+expect(GestaltBootSafetyPolicy.decide(
+    key: GestaltBootSafetyPolicy.CapabilityKey.liquidGlassLowPower,
+    machine: "iPhone16,1", osMajor: 27, currentValue: false, requested: true
+) == .deny(.unverifiedCapability),
+       "liquid glass stays fail-closed until verified")
+expect(GestaltBootSafetyPolicy.decide(
+    key: GestaltBootSafetyPolicy.CapabilityKey.stageManager,
+    machine: "iPad16,3", osMajor: 27, currentValue: false, requested: true
+) == .allow,
+       "M-series iPads may enable stage manager")
+expect(GestaltBootSafetyPolicy.decide(
+    key: GestaltBootSafetyPolicy.CapabilityKey.stageManager,
+    machine: "iPad8,1", osMajor: 18, currentValue: false, requested: true
+) == .deny(.unverifiedCapability),
+       "older iPads may not enable stage manager")
+expect(GestaltBootSafetyPolicy.decideValueWrite(
+    key: GestaltBootSafetyPolicy.IdentityKey.productType
+) == .deny(.identityKey),
+       "value writes to boot identity keys are refused")
+expect(GestaltBootSafetyPolicy.classify(
+    GestaltBootSafetyPolicy.IdentityKey.modelNumber
+) == .runtime, "regulatory model number is not a boot identity key")
+expect(GestaltBootSafetyPolicy.isProtectedFieldKey(
+    GestaltBootSafetyPolicy.IdentityKey.modelNumber
+), "field editor still protects the regulatory model number")
+expect(GestaltBootSafetyPolicy.decideValueWrite(
+    key: "UIParallaxCapability"
+) == .allow, "value writes to runtime keys stay allowed")
+
+// Backup compatibility.
+func makeGestaltBackup(uuid: String, cacheData: Data?) -> Data {
+    var root: [String: Any] = ["CacheUUID": uuid]
+    if let cacheData { root["CacheData"] = cacheData }
+    return (try? PropertyListSerialization.data(
+        fromPropertyList: root, format: .binary, options: 0
+    )) ?? Data()
+}
+let compatibleBackup = makeGestaltBackup(uuid: "AAAA", cacheData: Data(repeating: 0, count: 9))
+expect(GestaltBackupCompatibility.check(
+    plistData: compatibleBackup, expectedUUID: "aaaa", expectedCacheDataLength: 9
+) == .compatible, "case-insensitive UUID and exact CacheData length restore")
+expect(GestaltBackupCompatibility.check(
+    plistData: makeGestaltBackup(uuid: "BBBB", cacheData: Data(repeating: 0, count: 9)),
+    expectedUUID: "AAAA", expectedCacheDataLength: 9
+) == .cacheUUIDMismatch("BBBB"), "a backup from another OS build is refused")
+expect(GestaltBackupCompatibility.check(
+    plistData: makeGestaltBackup(uuid: "AAAA", cacheData: Data(repeating: 0, count: 8)),
+    expectedUUID: "AAAA", expectedCacheDataLength: 9
+) == .cacheDataLengthMismatch(expected: 9, actual: 8),
+       "a cache layout mismatch is refused")
+expect(GestaltBackupCompatibility.check(
+    plistData: Data([0x00, 0x01, 0x02]), expectedUUID: "AAAA", expectedCacheDataLength: nil
+) == .notAPlist, "a non-plist backup is refused")
+expect(GestaltBackupCompatibility.check(
+    plistData: makeGestaltBackup(uuid: "AAAA", cacheData: nil),
+    expectedUUID: "AAAA", expectedCacheDataLength: 9
+) == .missingCacheData, "a backup without CacheData is refused when the layout has it")
+
+// Raw Hex / Plist editor path guard.
+expect(FileEditSafetyPolicy.blockedReason(
+    for: "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
+) == "filereplace.blocked.prefix",
+       "the raw editors cannot write the MobileGestalt system group")
+expect(FileEditSafetyPolicy.blockedReason(
+    for: "/var/containers/Shared/SystemGroup/anything/x.plist"
+) == "filereplace.blocked.prefix",
+       "the /var spelling of the system group is blocked too")
+expect(FileEditSafetyPolicy.blockedReason(
+    for: "/private/var/mobile/Containers/Data/Application/ABCD/Documents/config.plist"
+) == nil, "application container files stay editable")
+expect(FileEditSafetyPolicy.blockedReason(
+    for: "/private/var/mobile/Containers/Shared/AppGroup/G/Library/ConfigurationProfiles/SharedDeviceConfiguration.plist"
+) == "filereplace.blocked.file_name",
+       "the configuration-profile plist is blocked even inside an App Group")
+expect(FileEditSafetyPolicy.blockedReason(
+    for: "/System/Library/CoreServices/SystemVersion.plist"
+) == "filereplace.blocked.prefix", "system files stay read-only")
+
 if failures == 0 {
     print("PASS: \(checks) policy checks")
     exit(0)

@@ -119,6 +119,7 @@
 		3106G208 /* NotificationSoundService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3106G108; };
 		3106G207 /* NotificationSoundPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3106G107; };
 		3106G205 /* GestaltEditPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3106G105; };
+		3106B205 /* GestaltBootSafetyPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3106B105; };
 		3105E207 /* AppCardList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3105E107; };
 		3105F200 /* wallpaper_zip.c in Sources */ = {isa = PBXBuildFile; fileRef = 3105F100; };
 		3105F201 /* WallpaperLabModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3105F102; };
@@ -328,6 +329,7 @@
 		3106G108 /* NotificationSoundService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSoundService.swift; sourceTree = "<group>"; };
 		3106G107 /* NotificationSoundPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSoundPolicy.swift; sourceTree = "<group>"; };
 		3106G105 /* GestaltEditPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GestaltEditPolicy.swift; sourceTree = "<group>"; };
+		3106B105 /* GestaltBootSafetyPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GestaltBootSafetyPolicy.swift; sourceTree = "<group>"; };
 		3105E107 /* AppCardList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppCardList.swift; sourceTree = "<group>"; };
 		3105F100 /* wallpaper_zip.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = wallpaper_zip.c; sourceTree = "<group>"; };
 		3105F101 /* wallpaper_zip.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = wallpaper_zip.h; sourceTree = "<group>"; };
@@ -600,6 +602,7 @@
 				3106G108 /* NotificationSoundService.swift */,
 				3106G107 /* NotificationSoundPolicy.swift */,
 				3106G105 /* GestaltEditPolicy.swift */,
+				3106B105 /* GestaltBootSafetyPolicy.swift */,
 				3105E119 /* FileReplaceService.swift */,
 				3105E103 /* CleanerSafetyPolicy.swift */,
 				3105E104 /* CleanerHistory.swift */,
@@ -888,6 +891,7 @@
 				3106G208,
 				3106G207,
 				3106G205,
+				3106B205,
 				3105D240,
 				3105D241,
 				3105D242,

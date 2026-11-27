@@ -244,6 +244,13 @@ struct HexViewerView: View {
         var updated = data
         updated.replaceSubrange(offset..<(offset + bytes.count), with: bytes)
         guard updated.count == data.count else { return }
+        if let reason = FileEditSafetyPolicy.blockedReason(for: path) {
+            notice = HexNotice(
+                title: language.text("hex.error"),
+                message: language.text(reason)
+            )
+            return
+        }
         isWorking = true
         let path = path
         let reason = "hex edit at \(offset)"

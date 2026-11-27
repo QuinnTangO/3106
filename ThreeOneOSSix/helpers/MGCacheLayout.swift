@@ -35,27 +35,27 @@ struct MGCacheDataLayout: Codable, Equatable, Sendable {
     static let hypertensionNotifKey = "4fh9efw4o1yaFqkXNCXoeA"   // HypertensionNotifications
 
     // Apple Intelligence & iOS 27 Advanced AI Boolean Slot Keys (slot >= 0, qtype = 11)
-    static let appIntellKey = "A62OafQ85EJAiiqKn4agtg"           // DeviceSupportsGenerativeModelSystems
-    static let photosCleanUpKey = "XNCjqOupLM/S8fNyxRNQTA"       // Photos Clean Up
-    static let handwritingSynthKey = "YgYIIViDt1kgzyIsIV61vA"    // Handwriting Synthesis
-    static let audioIntellKey = "rb2tKZxlj0Gm2tBmUQSLqQ"         // supports-audio-intelligence
-    static let personalTranslatorKey = "M1n2sAqf33NAOgZRGxQYBA"  // supports-personal-translator
+    static let appIntellKey = GestaltBootSafetyPolicy.CapabilityKey.appIntelligence          // DeviceSupportsGenerativeModelSystems
+    static let photosCleanUpKey = GestaltBootSafetyPolicy.CapabilityKey.photosCleanUp      // Photos Clean Up
+    static let handwritingSynthKey = GestaltBootSafetyPolicy.CapabilityKey.handwritingSynthesis    // Handwriting Synthesis
+    static let audioIntellKey = GestaltBootSafetyPolicy.CapabilityKey.audioIntelligence        // supports-audio-intelligence
+    static let personalTranslatorKey = GestaltBootSafetyPolicy.CapabilityKey.personalTranslator  // supports-personal-translator
 
     // Promoted Existing Hardware & UI Boolean Slot Keys (verified slot >= 0, qtype = 11)
-    static let islandKey = "YlEtTtHlNesRBMal1CqRaA"              // DeviceSupportsDynamicIsland
-    static let aodKey = "2OOJf1VhaM7NxfRok3HbWQ"                 // DeviceSupportsAlwaysOnDisplay
-    static let aoTimeKey = "j8/Omm6s1lsmTDFsXjsBfA"              // DeviceSupportsAlwaysOnTime
-    static let aodVibrancyKey = "ykpu7qyhqFweVMKtxNylWA"         // DeviceSupportsAODVibrancy
-    static let liquidGlassLowPowerKey = "SAGvsp6O6kAQ4fEfDJpC4Q" // DeviceSupportsLiquidGlassLowPower
-    static let chargeLimKey = "37NVydb//GP/GrhuTN+exg"           // DeviceSupports80ChargeLimit
-    static let bootChimeKey = "QHxt+hGLaBPbQJbXiUJX3w"           // DeviceSupportsBootChime
+    static let islandKey = GestaltBootSafetyPolicy.CapabilityKey.dynamicIsland              // DeviceSupportsDynamicIsland
+    static let aodKey = GestaltBootSafetyPolicy.CapabilityKey.aod                 // DeviceSupportsAlwaysOnDisplay
+    static let aoTimeKey = GestaltBootSafetyPolicy.CapabilityKey.aodTime              // DeviceSupportsAlwaysOnTime
+    static let aodVibrancyKey = GestaltBootSafetyPolicy.CapabilityKey.aodVibrancy         // DeviceSupportsAODVibrancy
+    static let liquidGlassLowPowerKey = GestaltBootSafetyPolicy.CapabilityKey.liquidGlassLowPower // DeviceSupportsLiquidGlassLowPower
+    static let chargeLimKey = GestaltBootSafetyPolicy.CapabilityKey.chargeLimit           // DeviceSupports80ChargeLimit
+    static let bootChimeKey = GestaltBootSafetyPolicy.CapabilityKey.bootChime           // DeviceSupportsBootChime
     static let crashDetKey = "HCzWusHQwZDea6nNhaKndw"            // DeviceSupportsCollisionSOS
     static let pwmKey = "6IejgN+1Fmu5/QrZFOIeNw"                 // DeviceSupportsPulseWidthMaximization
     static let appPencilKey = "yhHcB0iH0d1XzPO/CFd3ow"           // DeviceSupportsApplePencil
     static let camButtonKey = "CwvKxM2cEogD3p+HYgaW0Q"           // CameraButtonCapability
     static let actButtonKey = "cT44WE1EohiwRzhsZ8xEsw"           // RingerButtonCapability
     static let tapToWakeKey = "yZf3GTRMGTuwSV/lD7Cagw"           // DeviceSupportsTapToWake
-    static let stageMgrKey = "qeaj75wk3HF4DwQ8qbIi7g"            // DeviceSupportsEnhancedMultitasking
+    static let stageMgrKey = GestaltBootSafetyPolicy.CapabilityKey.stageManager            // DeviceSupportsEnhancedMultitasking
 
     // [测试特性] Newly Mined Experimental Boolean Slot Keys (100% verified slot >= 0, qtype = 11)
     static let shutterRelaxationKey = "P4ZJVy/zYuLy4ejRKP+0DA"          // DeviceSupportsRegionalCameraShutterRelaxation
@@ -73,8 +73,8 @@ struct MGCacheDataLayout: Codable, Equatable, Sendable {
     static let cameraHapticsKey = "XriAxQ+JY1z5nt5f3ftXVw"              // DeviceSupportsCameraHaptics
     static let legacyBatteryInfoKey = "Rq0MF/w+gXM66Ii4fkWOzg"          // DeviceShowsBatteryModelInformationLegacyHW
     static let legacyDynamicEndOfChargeKey = "nfR1IphTGCaoFNu3NrCtWQ"   // DeviceSupportsDynamicEndOfChargeLegacyHW
-    static let highLuminanceAODKey = "7brdL5xrEUWnlF9C0kdg5A"           // DeviceSupportsHighLuminanceAlwaysOnDisplay
-    static let aodFlipbookKey = "aoJSd/MXk7M40NgXTM6x+g"                // DeviceSupportsAlwaysOnDisplayFlipbook
+    static let highLuminanceAODKey = GestaltBootSafetyPolicy.CapabilityKey.aodHighLuminance           // DeviceSupportsHighLuminanceAlwaysOnDisplay
+    static let aodFlipbookKey = GestaltBootSafetyPolicy.CapabilityKey.aodFlipbook                // DeviceSupportsAlwaysOnDisplayFlipbook
     static let carPlay2Key = "PR+xeEtTAiUN0R25+EYGfw"                   // DeviceSupportsCarPlay2
     static let touchDelivery120HzKey = "2OK50OGmkXM1ospsh766WQ"         // TouchDelivery120Hz
     static let hearingAidEQKey = "SMgTCc2v9AU2ziIHRX8qww"               // hearingaid-audio-equalization
@@ -84,9 +84,9 @@ struct MGCacheDataLayout: Codable, Equatable, Sendable {
     static let usBloodOxygenKey = "E4vGMChwcVRKD8hMVxnRvg"              // DeviceSupportsUSLegallyCompliantBloodOxygen
     static let workoutUltraKey = "fu+4kyf8VcMBtgbMyJlLtg"               // WorkoutUltraMode
     static let timeInDaylightKey = "8gVfz9/8R1OtWBBtI0o/+Q"             // DeviceSupportsTimeInDaylight
-    static let siriHubKey = "waGD2UTpntjbDXD1r3oALQ"                    // DeviceSupportsSiriHub
-    static let onDeviceSiriKey = "O/7gbXWA5X2IRPVtDRU+bw"               // OnDeviceSiriCapability
-    static let modelPruningKey = "m4xs4mhvxnAopYrApoLDMw"               // DeviceSupportsInstructionFollowingPruningModels
+    static let siriHubKey = GestaltBootSafetyPolicy.CapabilityKey.siriHub                    // DeviceSupportsSiriHub
+    static let onDeviceSiriKey = GestaltBootSafetyPolicy.CapabilityKey.onDeviceSiri               // OnDeviceSiriCapability
+    static let modelPruningKey = GestaltBootSafetyPolicy.CapabilityKey.modelPruning               // DeviceSupportsInstructionFollowingPruningModels
 
     static let optionalFeatureSlotKeys: Set<String> = [
         audioMixKey,

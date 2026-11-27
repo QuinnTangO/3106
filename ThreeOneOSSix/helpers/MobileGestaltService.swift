@@ -18,6 +18,8 @@ enum MobileGestaltError: Error, Equatable {
     case missingCacheExtra
     case invalidValue
     case backupRequired
+    case backupIncompatible
+    case bootSafetyBlocked
 }
 
 extension MobileGestaltError: LocalizedError {
@@ -29,6 +31,8 @@ extension MobileGestaltError: LocalizedError {
         case .missingCacheExtra: return "The MobileGestalt cache has no CacheExtra dictionary."
         case .invalidValue: return "One of the values is invalid."
         case .backupRequired: return "A valid backup is required before restoring."
+        case .backupIncompatible: return "The backup belongs to a different system version."
+        case .bootSafetyBlocked: return "This write path is disabled by the boot-safety policy."
         }
     }
 
@@ -40,6 +44,8 @@ extension MobileGestaltError: LocalizedError {
         case .missingCacheExtra: return "gestalt.error.cache_extra"
         case .invalidValue: return "gestalt.error.value"
         case .backupRequired: return "gestalt.error.backup"
+        case .backupIncompatible: return "gestalt.error.backup_incompatible"
+        case .bootSafetyBlocked: return "gestalt.error.boot_blocked"
         }
     }
 }
@@ -62,6 +68,18 @@ enum MobileGestaltService {
     private static let subtypeKey = "ArtworkDeviceSubType"
     private static let artworkNameKey = "ArtworkDeviceProductDescription"
 
+    /// The legacy safe-subset editor writes invented CacheExtra keys and the
+    /// display subtype — both are boot-loop primitives. It is no longer
+    /// reachable from the UI and is hard-disabled in release builds; Debug
+    /// keeps it for local inspection only.
+    private static var legacyEditorAllowed: Bool {
+#if DEBUG
+        return true
+#else
+        return false
+#endif
+    }
+
     static func load() throws -> MobileGestaltState {
         let root = try readRoot()
         guard let cacheExtra = root[cacheExtraKey] as? [String: Any] else {
@@ -81,6 +99,9 @@ enum MobileGestaltService {
     }
 
     static func apply(_ state: MobileGestaltState) throws {
+        guard legacyEditorAllowed else {
+            throw MobileGestaltError.bootSafetyBlocked
+        }
         let path = gestaltPath
         let directory = (path as NSString).deletingLastPathComponent
 
@@ -146,7 +167,8 @@ enum MobileGestaltService {
                     data,
                     to: URL(fileURLWithPath: path),
                     feature: .gestalt,
-                    reason: "MobileGestalt safe subset"
+                    reason: "MobileGestalt safe subset",
+                    atomicReplace: true
                 )
             }
         }
@@ -164,6 +186,24 @@ enum MobileGestaltService {
             $0.kind == .original && $0.targetPath == canonical
         }) else {
             throw MobileGestaltError.backupRequired
+        }
+        // The restore writes a WHOLE cache file, so it must match the cache
+        // the running OS expects. A backup captured before an OTA carries the
+        // old CacheUUID / CacheData length; writing it over the current cache
+        // is the post-update boot-loop path. Validate before touching disk.
+        let payload = record.payloadURL(rootURL: BackupCenter.shared.rootURL)
+        guard let data = try? Data(contentsOf: payload) else {
+            throw MobileGestaltError.backupRequired
+        }
+        guard case .success(let layout) = MGCacheDataLayout.resolveFromLoadedLibrary() else {
+            throw MobileGestaltError.backupIncompatible
+        }
+        guard GestaltBackupCompatibility.check(
+            plistData: data,
+            expectedUUID: layout.uuid,
+            expectedCacheDataLength: layout.byteCount
+        ) == .compatible else {
+            throw MobileGestaltError.backupIncompatible
         }
         try BackupCenter.shared.restore(record)
     }
@@ -273,6 +313,9 @@ extension MobileGestaltService {
     /// value (or its absence) is baselined on first write so restore can
     /// revert surgically.
     static func applyArtworkSubtype(_ value: Int) throws {
+        guard legacyEditorAllowed else {
+            throw MobileGestaltError.bootSafetyBlocked
+        }
         let baselineKey = islandBaselineKey
         try GestaltPlistIO.withExclusiveAccess {
             var root = try GestaltPlistIO.readRoot()
