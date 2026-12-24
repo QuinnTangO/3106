@@ -11,7 +11,6 @@ struct SupervisedModeView: View {
     @State private var isBusy = false
     @State private var showConfirmation = false
     @State private var showClearConfirmation = false
-    @State private var pendingValue = false
     @State private var activeAlert: SupervisedAlert?
     @State private var hasLoaded = false
 
@@ -32,21 +31,16 @@ struct SupervisedModeView: View {
             }
 
             Section {
-                Button {
-                    pendingValue = true
-                    showConfirmation = true
-                } label: {
-                    Label(language.text("supervised.enable"), systemImage: "shield.lefthalf.filled")
+                // Retail supervision ON is permanently disabled in both UI and
+                // service (Setup Assistant 403 loop). Only audit and off/cleanup.
+                if isSupervised == true {
+                    Button(role: .destructive) {
+                        showConfirmation = true
+                    } label: {
+                        Label(language.text("supervised.audit.disable_now"), systemImage: "shield.slash")
+                    }
+                    .disabled(isBusy)
                 }
-                .disabled(isBusy || isSupervised == true)
-
-                Button(role: .destructive) {
-                    pendingValue = false
-                    showConfirmation = true
-                } label: {
-                    Label(language.text("supervised.disable"), systemImage: "shield.slash")
-                }
-                .disabled(isBusy || isSupervised == false)
 
                 Button {
                     reload()
@@ -55,7 +49,10 @@ struct SupervisedModeView: View {
                 }
                 .disabled(isBusy)
             } footer: {
-                Text(language.text("supervised.warning"))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(language.text("supervised.permanent_disable_notice"))
+                    Text(language.text("supervised.warning"))
+                }
             }
 
             auditSection
@@ -76,14 +73,16 @@ struct SupervisedModeView: View {
             hasLoaded = true
             reload()
         }
-        .sheet(isPresented: $showConfirmation) {
-            RiskConfirmationView(
-                titleKey: pendingValue ? "supervised.enable" : "supervised.disable",
-                riskKey: "risk.supervised",
-                confirmActionKey: "common.confirm"
-            ) {
-                apply(pendingValue)
+        .alert(
+            language.text("supervised.disable"),
+            isPresented: $showConfirmation
+        ) {
+            Button(language.text("supervised.audit.disable_now"), role: .destructive) {
+                apply(false)
             }
+            Button(language.text("common.cancel"), role: .cancel) {}
+        } message: {
+            Text(language.text("supervised.warning"))
         }
         .alert(language.text("supervised.audit.clear"), isPresented: $showClearConfirmation) {
             Button(language.text("supervised.audit.clear"), role: .destructive) {
@@ -204,6 +203,7 @@ struct SupervisedModeView: View {
                 try SupervisedModeService.apply(value)
                 DispatchQueue.main.async {
                     isSupervised = SupervisedModeService.currentState()
+                    audit = SupervisedModeService.audit()
                     isBusy = false
                     SoundEffects.play(.success)
                 }

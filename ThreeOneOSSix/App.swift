@@ -29,6 +29,12 @@ struct ThreeOneOSSixApp: App {
         log("app: 3106 \(appVersion) (\(appBuild)) launching — iOS \(AppInfo.osVersion) (\(AppInfo.osBuild)) \(AppInfo.machineName) cpu=\(cpu)")
         SandboxAccess.prepare()
         TempSpaceRegistry.purgeExpired()
+        // Register MG compatibility hooks synchronously before replaying any
+        // interrupted write journals so .gestalt journals are verified.
+        MobileGestaltService.registerSafetyIntegrations()
+        DispatchQueue.global(qos: .utility).async {
+            BackupCenter.shared.recoverPendingJournals()
+        }
     }
 
     private var language: AppLanguage {
@@ -202,6 +208,25 @@ class AppState: ObservableObject {
 
     var isSupported: Bool { unsupportedMessage == nil }
 
+    /// True when kernel-chain unlock must not be offered or repeated: either a
+    /// previous dirty run requires a device reboot, or this exact build/SoC is
+    /// not in the verified kernel-offset allowlist.
+    var kernelChainRetryBlocked: Bool {
+        if KernelExploit.requiresRebootBeforeRetry { return true }
+        let v = AppInfo.versionTuple
+        return !ExploitSupportPolicy.isKernelBuildAllowed(
+            build: AppInfo.osBuild, major: v.major, minor: v.minor, patch: v.patch
+        ) || !ExploitSupportPolicy.supportsKernelExploit(
+            major: v.major, minor: v.minor, patch: v.patch, isA10: DeviceCPU.isA10
+        )
+    }
+
+    func cancelKernelExploit() {
+        guard kernelExploitRunning else { return }
+        log("kexploit: user requested cancel — signaling cancellation")
+        KernelExploit.cancelCurrentRun()
+    }
+
     func detectSupport() {
         let v = AppInfo.versionTuple
         let supported = ExploitSupportPolicy.isSupported(
@@ -261,6 +286,7 @@ class AppState: ObservableObject {
         guard SandboxAccess.backend == .kernel,
               !autoRunAttempted,
               !kernelExploitRunning,
+              !KernelExploit.requiresRebootBeforeRetry,
               !exploitStatus.isSuccess,
               !exploitStatus.isFailed else { return }
         autoRunAttempted = true
@@ -299,6 +325,10 @@ class AppState: ObservableObject {
 
     func runKernelExploitIfNeeded() {
         refreshKernelExploitStatus()
+        guard !KernelExploit.requiresRebootBeforeRetry else {
+            log("kexploit: retry refused — dirty kernel lockout active until device reboot")
+            return
+        }
         // A tap is an explicit retry. The old `!exploitStatus.isFailed` guard
         // silently swallowed every tap after a failure while the orange banner
         // kept asking the user to tap — the 3.2.7 no-op on iOS 17.5.1.
@@ -324,6 +354,8 @@ class AppState: ObservableObject {
                     self.exploitStatus = .failed(method: backend.displayName, code: -1)
                     if backend == .worseQuery && !SandboxAccess.hasAppGroup {
                         log("app: worse_query needs an App Group; re-sign with a tool that provides one")
+                    } else if KernelExploit.requiresRebootBeforeRetry {
+                        log("kexploit: dirty kernel lockout active — reboot device before retrying")
                     } else {
                         log("app: \(backend.displayName) setup failed — tap retry to run the chain again")
                     }

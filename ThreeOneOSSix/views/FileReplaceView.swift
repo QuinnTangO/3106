@@ -304,6 +304,10 @@ struct FileReplaceView: View {
             }
             .disabled(targetPath.isEmpty || replacementData == nil)
 
+            Text(language.text("filereplace.safety_backup_note"))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
             Button {
                 performReplace()
             } label: {

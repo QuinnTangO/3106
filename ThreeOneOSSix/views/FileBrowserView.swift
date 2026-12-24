@@ -921,6 +921,7 @@ struct FileBrowserView: View {
     }
 
     private func commitNamePrompt() {
+        guard !readOnly else { return }
         guard let prompt = namePrompt else { return }
         let requestedName = nameInput
         namePrompt = nil
@@ -934,7 +935,8 @@ struct FileBrowserView: View {
             ) {
                 try FileManagerService.createFile(
                     named: requestedName,
-                    in: directoryURL
+                    in: directoryURL,
+                    readOnly: readOnly
                 ).path
             }
         case .createFolder:
@@ -944,7 +946,8 @@ struct FileBrowserView: View {
             ) {
                 try FileManagerService.createFolder(
                     named: requestedName,
-                    in: directoryURL
+                    in: directoryURL,
+                    readOnly: readOnly
                 ).path
             }
         case .rename(let entry):
@@ -954,7 +957,8 @@ struct FileBrowserView: View {
             ) {
                 try FileManagerService.renameItem(
                     at: URL(fileURLWithPath: entry.path),
-                    to: requestedName
+                    to: requestedName,
+                    readOnly: readOnly
                 ).path
             }
         case .archive(let selectedEntries):
@@ -974,13 +978,15 @@ struct FileBrowserView: View {
                 try FileManagerService.createZIPArchive(
                     containing: selectedEntries.map { URL(fileURLWithPath: $0.path) },
                     named: requestedName,
-                    in: directoryURL
-                ).archiveURL.path
+                    in: directoryURL,
+                    readOnly: readOnly
+).archiveURL.path
             }
         }
     }
 
     private func confirmDelete() {
+        guard !readOnly else { return }
         let targets = deleteTargets
         guard !targets.isEmpty else { return }
         deleteTargets = []
@@ -989,7 +995,7 @@ struct FileBrowserView: View {
             operationName: "delete"
         ) {
             for entry in targets {
-                try FileManagerService.deleteItem(at: URL(fileURLWithPath: entry.path))
+                try FileManagerService.deleteItem(at: URL(fileURLWithPath: entry.path), readOnly: readOnly)
             }
             return targets.map(\.path).joined(separator: ",")
         }
@@ -1051,6 +1057,7 @@ struct FileBrowserView: View {
     }
 
     private func beginPaste(_ payload: FileOperationPayload) {
+        guard !readOnly else { return }
         guard transferSession == nil, activityText == nil else { return }
         transferSession = FileTransferSession(
             payload: payload,
@@ -1119,6 +1126,7 @@ struct FileBrowserView: View {
         sourceURL: URL,
         policy: FileConflictPolicy
     ) {
+        guard !readOnly else { return }
         guard let session = transferSession else { return }
         let mode = session.mode
         let destinationDirectory = session.destinationDirectory
@@ -1129,7 +1137,8 @@ struct FileBrowserView: View {
                     at: sourceURL,
                     into: destinationDirectory,
                     mode: mode,
-                    conflictPolicy: policy
+                    conflictPolicy: policy,
+                    readOnly: readOnly
                 )
                 log(
                     "filebrowser: transfer succeeded mode=\(mode) " +
@@ -1224,6 +1233,7 @@ struct FileBrowserView: View {
         successNotice: ((String) -> FileReplacementNotice)? = nil,
         work: @escaping () throws -> String
     ) {
+        guard !readOnly else { return }
         activityText = activity
         let errorTitle = language.text("browser.operation_error_title")
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1252,6 +1262,7 @@ struct FileBrowserView: View {
     }
 
     private func requestImportPicker() {
+        guard !readOnly else { return }
         let requestID = UUID()
         pendingImportPickerID = requestID
         log("filebrowser: import requested destination=\(currentPath)")
@@ -1355,6 +1366,7 @@ struct FileBrowserView: View {
         destinationURL: URL,
         replaceExisting: Bool
     ) {
+        guard !readOnly else { return }
         guard let destinationDirectory = importSession?.destinationDirectory else { return }
         activityText = language.text("browser.importing", sourceURL.lastPathComponent)
         log(
@@ -1370,7 +1382,8 @@ struct FileBrowserView: View {
                 let result = try FileManagerService.importFile(
                     sourceURL,
                     into: destinationDirectory,
-                    replaceExisting: replaceExisting
+                    replaceExisting: replaceExisting,
+                    readOnly: readOnly
                 )
                 log(
                     "filebrowser: import succeeded path=\(result.destinationURL.path) " +
@@ -1483,11 +1496,23 @@ struct FileBrowserView: View {
         case .cannotExtract: key = "browser.error_extract"
         case .unsafeArchive: key = "browser.error_unsafe_archive"
         case .insufficientSpace: key = "browser.error_insufficient_space"
+        case .readOnlyDenied: key = "browser.error_read_only"
+        case .protectedPath: key = "browser.error_protected_path"
+        case .sqliteSidecarStandalone: key = "browser.error_sqlite_family"
         }
         return language.text(key)
     }
 
     private func load() {
+        guard FileBrowserView.isPathContained(currentPath, inside: containerPath) || currentPath == containerPath else {
+            entries = []
+            isLoadingEntries = false
+            operationNotice = FileReplacementNotice(
+                title: language.text("browser.operation_error_title"),
+                message: language.text("browser.error_protected_path")
+            )
+            return
+        }
         let shouldGrant = !hasGranted && ContainerAccessPolicy.shouldRequestGrant(isRoot: isRoot)
         hasGranted = true
         isLoadingEntries = true
@@ -1601,8 +1626,9 @@ struct FileBrowserView: View {
         ) {
             try FileManagerService.extractZIPArchive(
                 archiveURL,
-                into: directoryURL
-            ).destinationURL.path
+                into: directoryURL,
+readOnly: readOnly
+).destinationURL.path
         }
     }
 
@@ -1636,6 +1662,7 @@ struct FileBrowserView: View {
         _ result: Result<[URL], Error>,
         request: FileReplacementRequest
     ) {
+        guard !readOnly else { return }
         switch result {
         case .failure(let error):
             log("filebrowser: replacement picker failed error=\(error.localizedDescription)")
@@ -1672,8 +1699,9 @@ struct FileBrowserView: View {
                     log("filebrowser: replacement copy begin target=\(selection.targetName)")
                     let replacement = try FileReplacementService.replace(
                         target: selection.targetURL,
-                        with: selection.sourceURL
-                    )
+                        with: selection.sourceURL,
+readOnly: readOnly
+)
                     let size = ByteCountFormatter.string(
                         fromByteCount: replacement.byteCount,
                         countStyle: .file
@@ -1725,6 +1753,8 @@ struct FileBrowserView: View {
         case .symbolicLinkUnsupported: key = "browser.replace_error_symlink"
         case .sourceTooLarge: key = "browser.replace_error_too_large"
         case .replacementFailed: key = "browser.replace_error_failed"
+        case .readOnlyDenied: key = "browser.error_read_only"
+        case .protectedPath: key = "browser.error_protected_path"
         }
         return language.text(key)
     }
@@ -2071,6 +2101,20 @@ private struct FilePasteBar: View {
 }
 
 extension FileBrowserView {
+    static func normalizedBrowserPath(_ path: String) -> String {
+        let trimmed = (path as NSString).standardizingPath
+        if trimmed == "/var" || trimmed.hasPrefix("/var/") { return "/private" + trimmed }
+        return trimmed
+    }
+
+    static func isPathContained(_ path: String, inside root: String) -> Bool {
+        guard !path.isEmpty, !root.isEmpty, path.hasPrefix("/"), root.hasPrefix("/") else { return false }
+        let p = normalizedBrowserPath(path)
+        let r = normalizedBrowserPath(root)
+        if r == "/" { return p.hasPrefix("/") }
+        return p == r || p.hasPrefix(r + "/")
+    }
+
     init(
         containerPath: String,
         startPath: String,
@@ -2087,7 +2131,13 @@ extension FileBrowserView {
         self.readOnly = readOnly
         self.highlightPath = highlightPath
         self.filesTabSession = filesTabSession
-        _currentPath = State(initialValue: startPath)
+        let normalizedRoot = FileBrowserView.normalizedBrowserPath(containerPath)
+        let normalizedStart = FileBrowserView.normalizedBrowserPath(startPath)
+        let validStart = !containerPath.isEmpty
+            && FileBrowserView.isPathContained(normalizedStart, inside: normalizedRoot)
+            ? startPath
+            : containerPath
+        _currentPath = State(initialValue: validStart)
     }
 }
 

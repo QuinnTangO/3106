@@ -1,4 +1,20 @@
 import Foundation
+import Darwin
+
+/// Pure permission handling for AdLock original-mode receipts (P1-8).
+enum AdLockReceiptPolicy {
+    /// Extended attribute key holding the original POSIX mode of a locked item.
+    static let modeXattrName = "com.3106.adlock.original-mode"
+
+    /// `st_mode` low 12 permission bits are ALREADY an octal mode value — never
+    /// multiply them by `0o777`. Mask to `0o7777` (permission + setuid/setgid/sticky)
+    /// and fall back to a sane owner-usable default only when the stored value has
+    /// no permission bits at all.
+    static func sanitizedPOSIXMode(storedMode: UInt32) -> mode_t {
+        let masked = mode_t(storedMode & 0o7777)
+        return masked == 0 ? mode_t(0o755) : masked
+    }
+}
 
 extension Notification.Name {
     static let adLockWhitelistDidChange = Notification.Name("adlock.whitelistDidChange")

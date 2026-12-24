@@ -98,6 +98,101 @@ enum CleanerSafetyPolicy {
     /// True when the bundle is excluded from cleaning regardless of state.
     static func isProtectedBundle(_ bundleID: String) -> Bool {
         protectedBundleIDs.contains(bundleID)
+            || protectedBundleIDs.contains(where: { $0.lowercased() == bundleID.lowercased() })
+    }
+
+    /// Apple system apps / SpringBoard / Preferences / PosterBoard are outside
+    /// the cleaner's default scope (WQManager SAFETY.md). Pure string check.
+    static func isSystemBundle(_ bundleID: String) -> Bool {
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("com.apple.") || lower == "com.apple" || lower.hasPrefix("apple.")
+    }
+
+    /// Default scope: user-installed third-party apps only, minus protected IDs.
+    static func isThirdPartyCleanableBundle(_ bundleID: String) -> Bool {
+        !bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !isProtectedBundle(bundleID)
+            && !isSystemBundle(bundleID)
+    }
+
+    /// Pure path normalizer for cleaner policy: rejects empty/non-absolute paths,
+    /// backslashes, NUL/control characters, and raw `.` / `..` components before
+    /// mapping `/var` to `/private/var` and standardizing. Does NOT call realpath,
+    /// so it is deterministic for planned (possibly missing) paths in tests.
+    static func normalizedCleanerPath(_ rawPath: String) -> String? {
+        guard rawPath.hasPrefix("/"), !rawPath.contains("\\"),
+              !rawPath.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { return nil }
+        let rawSegments = rawPath.components(separatedBy: "/").filter { !$0.isEmpty }
+        guard !rawSegments.isEmpty,
+              !rawSegments.contains("."),
+              !rawSegments.contains("..") else { return nil }
+        var mapped = rawPath
+        if mapped == "/var" || mapped.hasPrefix("/var/") {
+            mapped = "/private" + mapped
+        }
+        let standardized = (mapped as NSString).standardizingPath
+        guard standardized.hasPrefix("/"), standardized != "/" else { return nil }
+        return standardized
+    }
+
+    /// Pure containment rule: `path` (canonicalized) must equal or lie strictly
+    /// below one of `allowedRootPrefixes` (also canonicalized), and must not be a
+    /// protected system path. Sibling prefixes (`/root/A` vs `/root/AB`) do not match.
+    static func isAllowedCleanerTargetPath(
+        _ path: String,
+        allowedRootPrefixes: [String]
+    ) -> Bool {
+        guard let normalized = normalizedCleanerPath(path),
+              !allowedRootPrefixes.isEmpty,
+              !isProtectedSystemPath(normalized),
+              FileEditSafetyPolicy.blockedReason(for: normalized) == nil else {
+            return false
+        }
+        for rawRoot in allowedRootPrefixes {
+            guard let root = normalizedCleanerPath(rawRoot), root != "/" else { continue }
+            if normalized == root || normalized.hasPrefix(root + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Pure combined decision for a cleaner target given scan/execution context.
+    static func canCleanTarget(
+        bundleID: String,
+        isRunning: Bool,
+        targetPath: String,
+        allowedRootPrefixes: [String]
+    ) -> Bool {
+        guard isThirdPartyCleanableBundle(bundleID), !isRunning else { return false }
+        return isAllowedCleanerTargetPath(targetPath, allowedRootPrefixes: allowedRootPrefixes)
+    }
+
+    /// Pure: normalizes, deduplicates, and drops any sub-root that lies inside
+    /// (or equals) an already kept root so overlapping targets never clean twice.
+    static func normalizedNonOverlappingSubroots(_ paths: [String]) -> [String] {
+        let normalized = Array(Set(paths.compactMap { normalizedCleanerPath($0) }))
+            .sorted { left, right in
+                let lc = left.split(separator: "/").count
+                let rc = right.split(separator: "/").count
+                return lc != rc ? lc < rc : left < right
+            }
+        var kept: [String] = []
+        for candidate in normalized where !kept.contains(where: { candidate.hasPrefix($0 + "/") || candidate == $0 }) {
+            kept.append(candidate)
+        }
+        return kept
+    }
+
+    /// True only for a direct user-app data container root:
+    /// `/private/var/mobile/Containers/Data/Application/<UUID>` (also accepts `/var` spelling).
+    static func isUserApplicationContainerRoot(_ rawPath: String) -> Bool {
+        guard let normalized = normalizedCleanerPath(rawPath) else { return false }
+        let prefix = "/private/var/mobile/Containers/Data/Application/"
+        guard normalized.hasPrefix(prefix) else { return false }
+        let rest = String(normalized.dropFirst(prefix.count))
+        return !rest.isEmpty && !rest.contains("/") && rest != "." && rest != ".."
     }
 
     /// A planned cleanup target: relative allowlist entry inside a container.
@@ -105,25 +200,54 @@ enum CleanerSafetyPolicy {
         let containerRoot: String
         let relativePath: String
         let absolutePath: String
+        var bundleID: String?
+        /// `(dev, ino)` of the resolved directory at scan time (nil when missing).
+        var identity: FileIdentitySnapshot?
+
+        init(
+            containerRoot: String,
+            relativePath: String,
+            absolutePath: String,
+            bundleID: String? = nil,
+            identity: FileIdentitySnapshot? = nil
+        ) {
+            self.containerRoot = containerRoot
+            self.relativePath = relativePath
+            self.absolutePath = absolutePath
+            self.bundleID = bundleID
+            self.identity = identity
+        }
 
         static func build(
             containerRoot: String,
-            relativePath: String
+            relativePath: String,
+            bundleID: String? = nil
         ) -> PlannedTarget? {
+            if let bundleID, isProtectedBundle(bundleID) { return nil }
+            guard let normalizedRoot = CleanerSafetyPolicy.normalizedCleanerPath(containerRoot)
+            else { return nil }
             let root = (containerRoot as NSString).standardizingPath
             guard root.hasPrefix("/"), root != "/" else { return nil }
+            let rawSegments = relativePath.components(separatedBy: "/")
             let components = relativePath.split(separator: "/").map(String.init)
             guard !components.isEmpty,
-                  !components.contains("."),
-                  !components.contains("..") else { return nil }
+                  !relativePath.contains("\\"),
+                  !relativePath.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                  !rawSegments.contains(where: { $0 == "." || $0 == ".." }),
+                  relativePath.split(separator: "/", omittingEmptySubsequences: false).count == components.count,
+                  !normalizedRoot.isEmpty
+            else { return nil }
             let absolute = components.reduce(root) {
                 ($0 as NSString).appendingPathComponent($1)
             }
             guard absolute.hasPrefix(root + "/") else { return nil }
+            let identity = FileIdentitySnapshot.captureResolved(atPath: absolute)
             return PlannedTarget(
                 containerRoot: root,
                 relativePath: relativePath,
-                absolutePath: absolute
+                absolutePath: absolute,
+                bundleID: bundleID,
+                identity: identity
             )
         }
     }
@@ -135,6 +259,8 @@ enum CleanerSafetyPolicy {
 
     enum TargetRejectReason: Equatable {
         case protectedSystemPath
+        case protectedBundle
+        case scopeNotAllowed
         case symlinkEscapesContainer
         case identityChanged
         case malformedPath
@@ -150,6 +276,9 @@ enum CleanerSafetyPolicy {
         guard target.absolutePath.hasPrefix("/"),
               target.absolutePath.hasPrefix(target.containerRoot + "/") else {
             return .rejected(reason: .malformedPath)
+        }
+        if let bundleID = target.bundleID, isProtectedBundle(bundleID) {
+            return .rejected(reason: .protectedBundle)
         }
         if isProtectedSystemPath(target.absolutePath) {
             return .rejected(reason: .protectedSystemPath)
@@ -197,12 +326,16 @@ enum CleanerSafetyPolicy {
            !snapshot.matchesCurrentPath(target.absolutePath) {
             return .rejected(reason: .identityChanged)
         }
+        if let identity = target.identity,
+           !identity.matchesResolvedPath(target.absolutePath) {
+            return .rejected(reason: .identityChanged)
+        }
         return .allowed
     }
 
     // MARK: - Identity snapshots (TOCTOU protection)
 
-    struct FileIdentitySnapshot: Equatable {
+    struct FileIdentitySnapshot: Equatable, Codable {
         let device: dev_t
         let inode: ino_t
         let existed: Bool
@@ -215,6 +348,27 @@ enum CleanerSafetyPolicy {
                 )
             }
             return FileIdentitySnapshot(device: 0, inode: 0, existed: false)
+        }
+
+        /// Captures `(dev, ino)` of the resolved target directory (`stat`, so an
+        /// in-container symlink like `Library/Caches -> tmp-cache` records the
+        /// inode of the directory a dirfd `fstat` will later observe).
+        static func captureResolved(atPath path: String) -> FileIdentitySnapshot {
+            var st = stat()
+            if stat(path, &st) == 0 {
+                return FileIdentitySnapshot(
+                    device: st.st_dev, inode: st.st_ino, existed: true
+                )
+            }
+            return FileIdentitySnapshot(device: 0, inode: 0, existed: false)
+        }
+
+        func matchesResolvedPath(_ path: String) -> Bool {
+            var st = stat()
+            let ok = stat(path, &st) == 0
+            if !existed { return !ok }
+            guard ok else { return false }
+            return st.st_dev == device && st.st_ino == inode
         }
 
         /// Re-stat and compare identity. A file that existed at scan time

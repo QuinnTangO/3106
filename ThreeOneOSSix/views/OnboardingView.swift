@@ -163,7 +163,7 @@ struct OnboardingView: View {
             versionRow(
                 icon: "checkmark.circle.fill",
                 title: "iOS 27.3",
-                value: "\(ExploitSupportPolicy.verifiedIOS27BuildGatedRange) · \(ExploitSupportPolicy.verifiedIOS27Builds.joined(separator: ", "))",
+                value: ExploitSupportPolicy.ios27BuildGatedDisplayValue,
                 color: .green
             )
         }

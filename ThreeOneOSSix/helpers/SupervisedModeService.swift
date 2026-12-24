@@ -23,6 +23,7 @@ enum SupervisedModeService {
         case notAConfigurationProfile
         case notFakeResidue
         case notGenuineEnrollment
+        case enablingPermanentlyDisabled
 
         var errorDescription: String? {
             switch self {
@@ -32,6 +33,7 @@ enum SupervisedModeService {
             case .notAConfigurationProfile: return "supervised.error.not_profile"
             case .notFakeResidue: return "supervised.error.not_residue"
             case .notGenuineEnrollment: return "supervised.error.not_genuine"
+            case .enablingPermanentlyDisabled: return "supervised.error.enable_disabled"
             }
         }
     }
@@ -59,26 +61,32 @@ enum SupervisedModeService {
         case fakeResidue(org: String)
     }
 
-    private static let genuineMDMKeys = [
-        "ConfigurationSource",
-        "PostSetupProfileWasInstalled",
-        "AwaitDeviceConfigured",
-        "CloudConfigurationUIComplete",
-        "ConfigurationURL",
-        "AnchorCertificates",
-        "SupervisorHostCertificates",
-    ]
+    /// Strict remote-management enrollment proof (Erosion-CN / Setup 403
+    /// red-line): Setup-completion markers such as `CloudConfigurationUIComplete`
+    /// or `PostSetupProfileWasInstalled` alone are NOT genuine MDM. Also an
+    /// IsSupervised=true file with extra benign keys and no enrollment evidence
+    /// is still fake residue (not `.clean`).
+    static func hasGenuineEnrollmentEvidence(_ root: [String: Any]) -> Bool {
+        if let url = root["ConfigurationURL"] as? String,
+           !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let anchors = root["AnchorCertificates"] as? [Any], !anchors.isEmpty {
+            return true
+        }
+        if let supervisors = root["SupervisorHostCertificates"] as? [Any], !supervisors.isEmpty {
+            return true
+        }
+        return false
+    }
 
     static func audit() -> CloudConfigAudit {
         guard let root = try? readRoot() else { return .clean }
         let org = root["OrganizationName"] as? String ?? ""
-        if genuineMDMKeys.contains(where: { root[$0] != nil }) {
+        if hasGenuineEnrollmentEvidence(root) {
             return .genuineMDM(org: org)
         }
-        let keys = Set(root.keys)
-        let fakeOnly: Set<String> = [supervisedKey, "OrganizationName"]
-        let supervised = (root[supervisedKey] as? NSNumber)?.boolValue == true
-        if supervised && keys.subtracting(fakeOnly).isEmpty {
+        if (root[supervisedKey] as? NSNumber)?.boolValue == true {
             return .fakeResidue(org: org)
         }
         return .clean
@@ -110,20 +118,18 @@ enum SupervisedModeService {
     }
 
     static func apply(_ supervised: Bool) throws {
+        // Permanent Erosion-CN red line: retail devices must NEVER set
+        // IsSupervised=true. Setup Assistant / mdmclient then loops on Remote
+        // Management 403. Enforced in service layer for every caller (even
+        // genuine-looking dictionaries), only false is writable.
+        guard !supervised else {
+            throw SupervisedError.enablingPermanentlyDisabled
+        }
         guard FileManager.default.fileExists(atPath: plistPath) else {
             throw SupervisedError.unavailable
         }
         var root = try readRoot()
-        if supervised {
-            // Enabling supervision on a plist that carries no MDM marker
-            // leaves a "fake supervision" residue: Setup Assistant can loop
-            // on it (or 403 after an OTA). Only a genuine enrollment may be
-            // toggled on; disabling stays available as recovery.
-            guard Self.genuineMDMKeys.contains(where: { root[$0] != nil }) else {
-                throw SupervisedError.notGenuineEnrollment
-            }
-        }
-        root[supervisedKey] = NSNumber(value: supervised)
+        root[supervisedKey] = NSNumber(value: false)
 
         let directory = containerPath
         let grant = ContainerStore.grantContainerAccess(directory)
@@ -142,12 +148,12 @@ enum SupervisedModeService {
             data,
             to: URL(fileURLWithPath: plistPath),
             feature: .gestalt,
-            reason: supervised ? "supervised:enable" : "supervised:disable"
+            reason: "supervised:disable"
         )
         ActivityHistory.log(
             .write,
             feature: "supervised",
-            supervised ? "IsSupervised=true" : "IsSupervised=false"
+            "IsSupervised=false"
         )
         SoundEffects.play(.confirm)
     }

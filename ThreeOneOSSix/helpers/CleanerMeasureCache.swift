@@ -134,9 +134,12 @@ enum CleanerMeasureCache {
         bytes: Int64,
         files: Int,
         directoryMTime preWalkMTime: Date?,
-        lockedDirectories: Int = 0
+        lockedDirectories: Int = 0,
+        isBudgetLimited: Bool = false
     ) {
-        guard let preWalkMTime else { return }
+        // A walk that hit its entry/time budget only measured a prefix of the
+        // subtree: caching it as an exact total understates the app's size.
+        guard let preWalkMTime, !isBudgetLimited else { return }
         queue.sync {
             var store = loadStore()
             var relatives = store[containerPath] ?? [:]

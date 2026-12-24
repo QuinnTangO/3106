@@ -189,7 +189,10 @@ enum GestaltRegionService {
         }
         // The chosen model must be a verified mapping for this machine.
         let machine = gestaltDeviceMachine()
-        guard nativeModel.id == machine else {
+        guard nativeModel.id == machine,
+              let verifiedTableModel = siriNativeModels.first(where: { $0.id == machine }),
+              verifiedTableModel.regulatory == nativeModel.regulatory,
+              nativeModel.regulatory.range(of: "^A[0-9]{4}$", options: .regularExpression) != nil else {
             throw GestaltRegionError.unknownMachine
         }
 
@@ -278,6 +281,11 @@ enum GestaltRegionService {
     /// only (iPhone 11..17 families without native AI, or the verified M4
     /// iPads), unknown machines refused before any write.
     static func applySiriAIExperimental(spoofModel: GestaltSiriModel) throws {
+        // Permanently fail-closed for internal compatibility (YumEdit 3.0.0
+        // voice-resource / Face ID corruption and iOS 27 boot-safety policy).
+        _ = spoofModel
+        throw GestaltRegionError.blockedByBootSafety(key: GestaltKeys.aiCapability)
+        #if false
         let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
         guard osMajor >= 27 else {
             throw GestaltRegionError.experimentalRequiresIOS27
@@ -372,6 +380,7 @@ enum GestaltRegionService {
             try GestaltPlistIO.writeRoot(root, reason: "siri-ai-exp:\(spoofModel.id)")
         }
         SoundEffects.play(.warning)
+        #endif
     }
 
     // MARK: - Restore

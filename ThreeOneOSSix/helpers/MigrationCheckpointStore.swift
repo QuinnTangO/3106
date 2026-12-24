@@ -98,7 +98,9 @@ enum MigrationCheckpointStore {
                   let receipt = try? decoder.decode(MigrationReceipt.self, from: data) else { continue }
             receipts.append(receipt)
         }
-        return receipts
+        // Newest first: never surface an unrelated months-old failure above
+        // the task that just interrupted.
+        return receipts.sorted { $0.updatedAt > $1.updatedAt }
     }
 
     static func remove(planID: UUID) {
@@ -109,19 +111,21 @@ enum MigrationCheckpointStore {
 
     static func notePendingTemp(planID: UUID, tempName: String) throws {
         var journal = readJournal(planID)
-        journal.pendingTemps.append(tempName)
-        writeJournal(journal, planID: planID)
+        if !journal.pendingTemps.contains(tempName) {
+            journal.pendingTemps.append(tempName)
+        }
+        try writeJournal(journal, planID: planID)
     }
 
     static func clearPendingTemp(planID: UUID, tempName: String) {
         var journal = readJournal(planID)
         journal.pendingTemps.removeAll { $0 == tempName }
-        writeJournal(journal, planID: planID)
+        try? writeJournal(journal, planID: planID)
     }
 
     /// Empties the journal after resume consumed the orphan list.
     static func clearJournal(planID: UUID) {
-        writeJournal(Journal(), planID: planID)
+        try? writeJournal(Journal(), planID: planID)
     }
 
     static func readJournal(_ planID: UUID) -> Journal {
@@ -133,15 +137,14 @@ enum MigrationCheckpointStore {
         return journal
     }
 
-    private static func writeJournal(_ journal: Journal, planID: UUID) {
+    private static func writeJournal(_ journal: Journal, planID: UUID) throws {
         let dir = planDirectory(planID)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        if let data = try? encoder.encode(journal) {
-            try? data.write(to: dir.appendingPathComponent("journal.json"), options: [.atomic])
-            syncFile(dir.appendingPathComponent("journal.json").path)
-        }
+        let data = try encoder.encode(journal)
+        try data.write(to: dir.appendingPathComponent("journal.json"), options: [.atomic])
+        syncFile(dir.appendingPathComponent("journal.json").path)
     }
 
     /// fsync a file by path — aligns with PatchTransaction's durable-write

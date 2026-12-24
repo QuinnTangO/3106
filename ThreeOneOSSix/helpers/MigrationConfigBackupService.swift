@@ -72,7 +72,7 @@ enum MigrationConfigBackupService {
                                                purpose: "config export \(app.bundleID)")
 
         var records: [FileRecord] = []
-        var stagedRoot = scratch.appendingPathComponent("payload", isDirectory: true)
+        let stagedRoot = scratch.appendingPathComponent("payload", isDirectory: true)
         try fm.createDirectory(at: stagedRoot, withIntermediateDirectories: true)
 
         if plistOnly {
@@ -113,6 +113,7 @@ enum MigrationConfigBackupService {
         let staging = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("3106-cfg-import-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
         let lease = TempSpaceRegistry.register(url: staging, retention: .session,
                                                purpose: "config import")
 
@@ -122,10 +123,14 @@ enum MigrationConfigBackupService {
             if securityScoped { url.stopAccessingSecurityScopedResource() }
         }
 
-        _ = try ZIPArchiveExtractor.extract(archiveURL: url, into: staging)
-        TempSpaceRegistry.forget(lease) // extraction moved in; contents live on
+        let extraction = try ZIPArchiveExtractor.extract(archiveURL: url, into: staging, fileManager: fm)
+        let extractedRoot = extraction.destinationURL.standardizedFileURL
+        let stagingRootPath = staging.standardizedFileURL.path
+        guard extractedRoot.path.hasPrefix(stagingRootPath + "/") else {
+            throw ConfigError.archiveInvalid("extraction escaped staging")
+        }
 
-        let manifestURL = staging.appendingPathComponent(manifestName)
+        let manifestURL = extractedRoot.appendingPathComponent(manifestName)
         guard fm.fileExists(atPath: manifestURL.path) else {
             throw ConfigError.manifestMissing
         }
@@ -138,28 +143,117 @@ enum MigrationConfigBackupService {
             throw ConfigError.unsupportedFormat(manifest.format)
         }
 
-        let payloadRoot = staging.appendingPathComponent("payload", isDirectory: true)
-        for record in manifest.files {
-            let path = payloadRoot.appendingPathComponent(record.path)
-            guard let data = try? Data(contentsOf: path) else {
-                throw ConfigError.hashMismatch(record.path)
-            }
-            if Int64(data.count) != record.bytes {
-                throw ConfigError.hashMismatch(record.path)
-            }
-            let hex = try MigrationResumeService.fileHash(path.path, fileManager: fm)
-            if hex != record.sha256 {
-                throw ConfigError.hashMismatch(record.path)
-            }
+        let declared = manifest.files.map(\.path)
+        let declaredSet = Set(declared)
+        guard declaredSet.count == declared.count else {
+            throw ConfigError.archiveInvalid("duplicate manifest record path")
+        }
+        for path in declared where !ConfigRelativePathPolicy.isValid(path) {
+            throw ConfigError.archiveInvalid("unsafe record path: \(path)")
         }
 
-        // Promote staging into the library store.
-        let store = configStoreDirectory().appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: store.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try fm.moveItem(at: staging, to: store)
+        let actualFiles = try collectUnpackedFiles(root: extractedRoot)
+        let allowedSet = declaredSet.union([manifestName])
+        guard actualFiles.isSubset(of: allowedSet), declaredSet.isSubset(of: actualFiles) else {
+            throw ConfigError.archiveInvalid("archive contains undeclared files")
+        }
 
-        return ImportedSet(id: UUID(), manifest: manifest,
-                           directoryURL: store, importedAt: Date())
+        let payloadRoot = extractedRoot.appendingPathComponent("payload", isDirectory: true)
+        for record in manifest.files {
+            let sourceURL = try verifiedPayloadURL(recordPath: record.path, payloadRoot: payloadRoot)
+            let data = try Data(contentsOf: sourceURL)
+            guard Int64(data.count) == record.bytes else {
+                throw ConfigError.hashMismatch(record.path)
+            }
+            let hex = try MigrationResumeService.fileHash(sourceURL.path, fileManager: fm)
+            if hex != record.sha256 { throw ConfigError.hashMismatch(record.path) }
+        }
+
+        let storeID = UUID()
+        let storeParent = configStoreDirectory()
+        try fm.createDirectory(at: storeParent, withIntermediateDirectories: true)
+        let store = storeParent.appendingPathComponent(storeID.uuidString, isDirectory: true)
+        if fm.fileExists(atPath: store.path) { try fm.removeItem(at: store) }
+        try fm.moveItem(at: extractedRoot, to: store)
+        TempSpaceRegistry.forget(lease)
+        return ImportedSet(id: storeID, manifest: manifest, directoryURL: store, importedAt: Date())
+    }
+    private static func verifiedPayloadURL(recordPath: String, payloadRoot: URL) throws -> URL {
+        guard ConfigRelativePathPolicy.isValid(recordPath) else {
+            throw ConfigError.archiveInvalid("unsafe record path")
+        }
+        let rootPath = payloadRoot.standardizedFileURL.path
+        let sourceURL = URL(fileURLWithPath: (rootPath as NSString).appendingPathComponent(recordPath))
+            .standardizedFileURL
+        guard sourceURL.path.hasPrefix(rootPath + "/") else {
+            throw ConfigError.archiveInvalid("source escaped payload root")
+        }
+        let relComponents = recordPath.split(separator: "/").map(String.init)
+        var current = payloadRoot.standardizedFileURL.path
+        for (index, component) in relComponents.enumerated() {
+            current = (current as NSString).appendingPathComponent(component)
+            var st = stat()
+            guard lstat(current, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else {
+                throw ConfigError.archiveInvalid("symlink or missing component in record path")
+            }
+            if index < relComponents.count - 1 {
+                guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                    throw ConfigError.archiveInvalid("non-directory ancestor")
+                }
+            } else {
+                guard (st.st_mode & S_IFMT) == S_IFREG else {
+                    throw ConfigError.archiveInvalid("payload entry not regular file")
+                }
+            }
+        }
+        return sourceURL
+    }
+
+    private static func collectUnpackedFiles(root: URL) throws -> Set<String> {
+        let rootPath = root.standardizedFileURL.path
+        var result = Set<String>()
+        var pending: [(full: String, rel: String)] = [(rootPath, "")]
+        while let item = pending.popLast() {
+            for name in try FileManager.default.contentsOfDirectory(atPath: item.full) {
+                let full = (item.full as NSString).appendingPathComponent(name)
+                let rel = item.rel.isEmpty ? name : item.rel + "/" + name
+                var st = stat()
+                guard lstat(full, &st) == 0 else {
+                    throw ConfigError.archiveInvalid("unreadable staging entry")
+                }
+                let type = st.st_mode & S_IFMT
+                if type == S_IFLNK {
+                    throw ConfigError.archiveInvalid("symlink entry in package")
+                } else if type == S_IFDIR {
+                    pending.append((full, rel))
+                } else if type == S_IFREG {
+                    result.insert(rel)
+                } else {
+                    throw ConfigError.archiveInvalid("special file entry in package")
+                }
+            }
+        }
+        return result
+    }
+
+    private static func assertNoSymlinkAncestors(root: URL, descendant: URL) throws {
+        let rootPath = root.standardizedFileURL.path
+        let destPath = descendant.standardizedFileURL.path
+        guard destPath.hasPrefix(rootPath + "/") else {
+            throw ConfigError.archiveInvalid("path escaped Preferences root")
+        }
+        var current = rootPath
+        var st = stat()
+        guard lstat(current, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw ConfigError.archiveInvalid("Preferences root is not a real directory")
+        }
+        let rel = String(destPath.dropFirst(rootPath.count + 1))
+        for part in rel.split(separator: "/").map(String.init).dropLast() {
+            current = (current as NSString).appendingPathComponent(part)
+            guard lstat(current, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+                throw ConfigError.archiveInvalid("ancestor is symlink or non-directory")
+            }
+        }
     }
 
     /// Lists verified sets currently stored in the sandbox library.
@@ -196,35 +290,109 @@ enum MigrationConfigBackupService {
             throw ConfigError.archiveInvalid("exchange not applicable to config sets")
         }
         let fm = FileManager.default
+        guard !app.containerPath.isEmpty else {
+            throw ConfigError.archiveInvalid("empty target container")
+        }
+        let containerPath = ContainerStore.resolveAppContainerPath(bundleID: app.bundleID)
+            ?? app.containerPath
+        guard !AppRunStateProbe.isRunning(bundleID: app.bundleID) else {
+            throw ConfigError.archiveInvalid(NSLocalizedString("migration.error.running_apps", comment: ""))
+        }
+        let prefsRoot = URL(fileURLWithPath: containerPath)
+            .appendingPathComponent("Library/Preferences", isDirectory: true).standardizedFileURL
+        let prefsPath = prefsRoot.path
+
         let payloadRoot = set.directoryURL.appendingPathComponent("payload", isDirectory: true)
-        let targetPrefs = (app.containerPath as NSString).appendingPathComponent("Library/Preferences")
-
-        let grant = ContainerStore.grantContainerAccess(app.containerPath)
-        defer {
-            if grant >= 0 { SandboxAccess.release(grant) }
+        let declared = set.manifest.files.map(\.path)
+        guard Set(declared).count == declared.count else {
+            throw ConfigError.archiveInvalid("duplicate record path")
         }
-        try fm.createDirectory(atPath: targetPrefs, withIntermediateDirectories: true, attributes: nil)
-
+        struct PreparedItem { let destination: URL; let data: Data }
+        var prepared: [PreparedItem] = []
         for record in set.manifest.files {
-            try token?.check()
-            let source = payloadRoot.appendingPathComponent(record.path)
-            let destination = (targetPrefs as NSString).appendingPathComponent(record.path)
-            let destDir = (destination as NSString).deletingLastPathComponent
-            try fm.createDirectory(atPath: destDir, withIntermediateDirectories: true, attributes: nil)
-
-            let existed = fm.fileExists(atPath: destination)
-            let data = try Data(contentsOf: source)
-            if existed {
-                // VerifiedFileWriter semantics: version snapshot, verified
-                // in-place write, rollback on failure — free of charge here.
-                try VerifiedFileWriter.write(data, to: URL(fileURLWithPath: destination),
-                                             feature: .migration, reason: "config-apply")
-            } else {
-                try data.write(to: URL(fileURLWithPath: destination), options: [.atomic])
+            if token?.isCancelled == true { throw CancellationError() }
+            guard ConfigRelativePathPolicy.isValid(record.path) else {
+                throw ConfigError.archiveInvalid("unsafe record path: \(record.path)")
             }
+            let source = try verifiedPayloadURL(recordPath: record.path, payloadRoot: payloadRoot)
+            let data = try Data(contentsOf: source)
+            guard Int64(data.count) == record.bytes,
+                  (try? MigrationResumeService.fileHash(source.path, fileManager: fm)) == record.sha256 else {
+                throw ConfigError.hashMismatch(record.path)
+            }
+            let destination = URL(fileURLWithPath: (prefsPath as NSString).appendingPathComponent(record.path))
+                .standardizedFileURL
+            guard destination.path.hasPrefix(prefsPath + "/") else {
+                throw ConfigError.archiveInvalid("destination escaped Preferences")
+            }
+            prepared.append(PreparedItem(destination: destination, data: data))
         }
-        ActivityHistory.log(.write, feature: "config-apply",
-                            "\(set.manifest.sourceBundleID) → \(app.bundleID) (\(mode.rawValue)), \(set.manifest.files.count) files")
+
+        let rollbackDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("3106-cfg-rollback-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: rollbackDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: rollbackDir) }
+
+        struct PriorState { let destination: URL; let backupURL: URL?; let existed: Bool }
+        var applied: [PriorState] = []
+
+        let grant = ContainerStore.grantContainerAccess(containerPath)
+        defer { SandboxAccess.release(grant) }
+
+        do {
+            for (index, item) in prepared.enumerated() {
+                if token?.isCancelled == true { throw CancellationError() }
+                try fm.createDirectory(at: item.destination.deletingLastPathComponent(),
+                                       withIntermediateDirectories: true)
+                try assertNoSymlinkAncestors(root: prefsRoot, descendant: item.destination)
+
+                var st = stat()
+                let existed = lstat(item.destination.path, &st) == 0
+                var backupURL: URL? = nil
+                if existed {
+                    guard (st.st_mode & S_IFMT) == S_IFREG else {
+                        throw ConfigError.archiveInvalid("target is not a regular file")
+                    }
+                    let copy = rollbackDir.appendingPathComponent("prior-\(index)")
+                    try fm.copyItem(at: item.destination, to: copy)
+                    backupURL = copy
+                }
+                applied.append(PriorState(destination: item.destination, backupURL: backupURL, existed: existed))
+                _ = try VerifiedFileWriter.write(
+                    item.data,
+                    to: item.destination,
+                    feature: .migration,
+                    reason: "config-apply \(app.bundleID)",
+                    containerPath: containerPath,
+                    bundleID: app.bundleID
+                )
+            }
+        } catch {
+            for prior in applied.reversed() {
+                if prior.existed, let backupURL = prior.backupURL,
+                   let bytes = try? Data(contentsOf: backupURL) {
+                    _ = try? VerifiedFileWriter.write(
+                        bytes,
+                        to: prior.destination,
+                        feature: .migration,
+                        reason: "config-apply-rollback",
+                        containerPath: containerPath,
+                        bundleID: app.bundleID
+                    )
+                } else if !prior.existed {
+                    var cur = stat()
+                    if lstat(prior.destination.path, &cur) == 0,
+                       (cur.st_mode & S_IFMT) == S_IFREG {
+                        _ = unlink(prior.destination.path)
+                    }
+                }
+            }
+            throw error
+        }
+
+        let actionLabel = mode == .replace ? "replace" : "merge"
+        ActivityHistory.log(.restore, feature: "configbackup",
+                            "\(app.bundleID) · \(actionLabel) \(prepared.count) prefs files")
     }
 
     // MARK: - Staging helpers
@@ -296,5 +464,27 @@ extension String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
         let mapped = unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
         return String(mapped).isEmpty ? "app" : String(mapped)
+    }
+}
+
+/// Strict relative-path validator for .3106cfg manifest entries (pure Foundation).
+enum ConfigRelativePathPolicy {
+    static let maximumComponents = 64
+    static let maximumUTF8Bytes = 1024
+
+    static func isValid(_ path: String) -> Bool {
+        guard !path.isEmpty,
+              !path.hasPrefix("/"),
+              !path.hasPrefix("~"),
+              !path.contains("\\"),
+              !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { return false }
+        guard path.utf8.count <= maximumUTF8Bytes else { return false }
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.isEmpty, segments.count <= maximumComponents else { return false }
+        for segment in segments where segment.isEmpty || segment == "." || segment == ".." {
+            return false
+        }
+        return true
     }
 }

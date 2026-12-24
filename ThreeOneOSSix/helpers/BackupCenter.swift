@@ -129,6 +129,49 @@ extension BackupError: LocalizedError {
 final class BackupCenter {
     static let shared = BackupCenter()
 
+    /// Hook registered by MobileGestaltService for live-library MG layout,
+    /// osBuild and identity compatibility checks before MG restores/journals.
+    /// Kept as a closure so BackupCenter stays self-contained in the harness.
+    static var preRestoreValidator: ((BackupRecord, Data) throws -> Void)?
+
+    /// True only for an actual MobileGestalt cache plist path, never for other
+    /// files that merely use the `.gestalt` backup feature label.
+    static func isMobileGestaltTarget(_ path: String) -> Bool {
+        (path as NSString).lastPathComponent.lowercased() == "com.apple.mobilegestalt.plist"
+    }
+
+    static var currentOSBuild: String { osBuild }
+
+    static func propertyListValuesEqual(_ lhs: Any?, _ rhs: Any?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): return true
+        case (let l?, let r?):
+            if let ln = l as? NSNumber, let rn = r as? NSNumber {
+                let lBool = CFGetTypeID(ln) == CFBooleanGetTypeID()
+                let rBool = CFGetTypeID(rn) == CFBooleanGetTypeID()
+                guard lBool == rBool else { return false }
+            }
+            return (l as? NSObject)?.isEqual(r) ?? false
+        default: return false
+        }
+    }
+
+    /// Fallback MG check used when no service hook is registered (tests/tools).
+    static func basicMGCompatibilityCheck(_ data: Data, againstCurrentDiskAt target: URL) throws {
+        guard let restored = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let currentData = try? Data(contentsOf: target),
+              let current = try? PropertyListSerialization.propertyList(from: currentData, options: [], format: nil) as? [String: Any],
+              let uuid = restored["CacheUUID"] as? String,
+              let currentUUID = current["CacheUUID"] as? String,
+              uuid.caseInsensitiveCompare(currentUUID) == .orderedSame,
+              let cacheData = restored["CacheData"] as? Data,
+              let currentCacheData = current["CacheData"] as? Data,
+              cacheData.count == currentCacheData.count,
+              propertyListValuesEqual(restored["CacheVersion"], current["CacheVersion"]) else {
+            throw BackupError.restoreFailed("MobileGestalt backup is incompatible with the current cache layout")
+        }
+    }
+
     let rootURL: URL
     private let fileManager: FileManager
     private let lock = NSRecursiveLock()
@@ -432,42 +475,172 @@ final class BackupCenter {
             throw BackupError.recordMissing(record.id.uuidString)
         }
         let payload = record.payloadURL(rootURL: rootURL)
-        guard fileManager.fileExists(atPath: payload.path) else {
-            throw BackupError.recordMissing(record.id.uuidString)
+        let payloadInfo = try regularFileIdentity(payload)
+        guard payloadInfo.size == record.byteCount else {
+            throw BackupError.restoreFailed("payload size mismatch \(record.id.uuidString)")
         }
-        let payloadHash = try hashFile(payload)
-        guard payloadHash == record.sha256 else {
+        let data = try readRegularFile(at: payload)
+        guard (try? hashFile(payload)) == record.sha256, Self.hashData(data) == record.sha256 else {
             throw BackupError.restoreFailed("payload hash mismatch \(record.id.uuidString)")
         }
 
-        let target = URL(fileURLWithPath: record.targetPath)
-        if fileManager.fileExists(atPath: target.path) {
-            // Make the restore itself undoable before touching the target.
-            _ = try createVersionLocked(
+        let target = URL(fileURLWithPath: record.targetPath).standardizedFileURL
+        // Target must exist, be non-symlink and be a regular file.
+        let originalTargetData = try readRegularFile(at: target)
+        let isMG = Self.isMobileGestaltTarget(target.path)
+
+        if isMG {
+            guard record.osBuild.isEmpty || record.osBuild == Self.currentOSBuild else {
+                throw BackupError.restoreFailed("MobileGestalt backup osBuild mismatch: \(record.osBuild)")
+            }
+            if let validator = Self.preRestoreValidator {
+                try validator(record, data)
+            } else {
+                try Self.basicMGCompatibilityCheck(data, againstCurrentDiskAt: target)
+            }
+        }
+
+        // Make the restore itself undoable before touching the target.
+        _ = try createVersionLocked(
+            target: target,
+            feature: record.feature,
+            containerPath: record.containerPath,
+            bundleID: record.bundleID,
+            reason: "before restore of \(record.id.uuidString.prefix(8))"
+        )
+
+        if isSQLiteTarget(target: target, data: originalTargetData) {
+            try restoreSQLiteDatabaseLocked(
+                data: data,
                 target: target,
-                feature: record.feature,
-                containerPath: record.containerPath,
-                bundleID: record.bundleID,
-                reason: "before restore of \(record.id.uuidString.prefix(8))"
+                expectedHash: record.sha256,
+                record: record
             )
+            return
         }
 
         do {
-            let data = try Data(contentsOf: payload, options: .mappedIfSafe)
             try writeDataInPlace(data, to: target)
-            let writtenHash = try hashFile(target)
-            guard writtenHash == record.sha256 else {
+            guard (try? hashFile(target)) == record.sha256 else {
                 throw BackupError.restoreFailed("restored file hash mismatch \(record.targetPath)")
             }
-            // A stale -wal would be replayed over the restored file on the next
-            // open, so the restore has to reach past the main file.
-            try neutralizeSQLiteSidecarsLocked(
-                target: target,
-                feature: record.feature,
-                containerPath: record.containerPath,
-                bundleID: record.bundleID,
-                reason: "before restore of \(record.id.uuidString.prefix(8))"
+        } catch {
+            do {
+                try writeDataInPlace(originalTargetData, to: target)
+            } catch let rollbackError {
+                throw BackupError.restoreFailed(
+                    "restore failed (\(error.localizedDescription)) and rollback failed (\(rollbackError.localizedDescription))"
+                )
+            }
+            throw error is BackupError ? error : BackupError.restoreFailed(error.localizedDescription)
+        }
+    }
+
+    private func isSQLiteTarget(target: URL, data: Data) -> Bool {
+        if data.count >= SQLiteSidecarPolicy.header.count,
+           SQLiteSidecarPolicy.hasSQLiteHeader(data) {
+            return true
+        }
+        let ext = (target.path as NSString).pathExtension.lowercased()
+        return ext == "db" || ext == "sqlite" || ext == "sqlite3"
+    }
+
+    /// Four-file SQLite restore transaction (main + -wal/-shm/-journal):
+    /// refuses databases currently locked by another process, moves old
+    /// generation files aside via same-volume rename, installs the restored
+    /// main file with no fake sidecars, fsyncs the directory, and restores
+    /// every original file from aside on any failure.
+    private func restoreSQLiteDatabaseLocked(
+        data: Data,
+        target: URL,
+        expectedHash: String,
+        record: BackupRecord
+    ) throws {
+        let mainPath = target.path
+        let suffixes = ["-wal", "-shm", "-journal"]
+        let names = [target.lastPathComponent] + suffixes.map { target.lastPathComponent + $0 }
+        let paths = [mainPath] + suffixes.map { mainPath + $0 }
+
+        for p in paths where lstatExists(p) {
+            var info = stat()
+            guard lstat(p, &info) == 0 else { throw BackupError.restoreFailed("lstat failed: \(p)") }
+            guard (info.st_mode & S_IFMT) != S_IFLNK else { throw BackupError.targetIsSymbolicLink(p) }
+            guard (info.st_mode & S_IFMT) == S_IFREG else { throw BackupError.targetNotRegularFile(p) }
+        }
+
+        let lockFD = open(mainPath, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard lockFD >= 0 else {
+            throw BackupError.restoreFailed("cannot open database for locking \(mainPath) errno \(errno)")
+        }
+        defer { close(lockFD) }
+        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
+            throw BackupError.restoreFailed("database is currently in use; close its app before restoring (\(mainPath))")
+        }
+        defer { flock(lockFD, LOCK_UN) }
+
+        for p in paths.dropFirst() where lstatExists(p) {
+            _ = try? createVersionLocked(
+                target: URL(fileURLWithPath: p), feature: record.feature,
+                containerPath: record.containerPath, bundleID: record.bundleID,
+                reason: "sidecar before sqlite restore"
             )
+        }
+
+        let parent = target.deletingLastPathComponent()
+        let parentPath = parent.path
+        let asideDir = parent.appendingPathComponent(".3106-sqlite-aside-\(UUID().uuidString)", isDirectory: true)
+        let stagedNew = parent.appendingPathComponent(".3106-sqlite-new-\(UUID().uuidString)", isDirectory: false)
+        try fileManager.createDirectory(at: asideDir, withIntermediateDirectories: false)
+        fsyncDirectory(parentPath)
+
+        var committed = false
+        defer {
+            if !committed {
+                if lstatExists(stagedNew.path) { unlink(stagedNew.path) }
+                for name in names {
+                    let dest = parent.appendingPathComponent(name).path
+                    let from = asideDir.appendingPathComponent(name).path
+                    if lstatExists(from) {
+                        if lstatExists(dest) { unlink(dest) }
+                        rename(from, dest)
+                    } else if name != target.lastPathComponent && lstatExists(dest) {
+                        // Remove sidecars newly introduced by this failed pass.
+                        unlink(dest)
+                    }
+                }
+                fsyncDirectory(parentPath)
+                try? fileManager.removeItem(at: asideDir)
+                fsyncDirectory(parentPath)
+            }
+        }
+
+        do {
+            try prepareStagedFile(data, at: stagedNew, template: target)
+            fsyncDirectory(parentPath)
+
+            for (name, path) in zip(names, paths) where lstatExists(path) {
+                let asidePath = asideDir.appendingPathComponent(name).path
+                guard rename(path, asidePath) == 0 else {
+                    throw BackupError.restoreFailed("rename to sqlite aside failed errno \(errno)")
+                }
+            }
+            fsyncDirectory(parentPath)
+
+            guard rename(stagedNew.path, mainPath) == 0 else {
+                throw BackupError.restoreFailed("install restored sqlite main file failed errno \(errno)")
+            }
+            fsyncDirectory(parentPath)
+
+            guard (try? hashFile(target)) == expectedHash else {
+                throw BackupError.restoreFailed("restored sqlite hash mismatch")
+            }
+            for p in paths.dropFirst() where lstatExists(p) {
+                throw BackupError.restoreFailed("unexpected sqlite sidecar survived: \(p)")
+            }
+
+            committed = true
+            try? fileManager.removeItem(at: asideDir)
+            fsyncDirectory(parentPath)
         } catch let error as BackupError {
             throw error
         } catch {
@@ -475,40 +648,39 @@ final class BackupCenter {
         }
     }
 
-    /// Empties the SQLite `-wal` / `-shm` beside a just-restored database.
-    /// Each sidecar that still holds bytes is snapshotted first, so the restore
-    /// stays undoable. Non-regular entries abort the restore: silently skipping
-    /// them would leave a live WAL pointing at the wrong pages.
-    private func neutralizeSQLiteSidecarsLocked(
-        target: URL,
-        feature: BackupFeature,
-        containerPath: String?,
-        bundleID: String?,
-        reason: String
-    ) throws {
-        guard SQLiteSidecarPolicy.isSQLiteFile(path: target.path) else { return }
+    private func lstatExists(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0
+    }
 
-        for sidecarPath in SQLiteSidecarPolicy.sidecars(for: target.standardizedFileURL.path) {
-            var info = stat()
-            guard lstat(sidecarPath, &info) == 0 else { continue }   // absent is the common case
-            guard (info.st_mode & S_IFMT) != S_IFLNK else {
-                throw BackupError.targetIsSymbolicLink(sidecarPath)
-            }
-            guard (info.st_mode & S_IFMT) == S_IFREG else {
-                throw BackupError.targetNotRegularFile(sidecarPath)
-            }
-            guard info.st_size > 0 else { continue }
+    private func fsyncDirectory(_ path: String) {
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        fsync(fd)
+        close(fd)
+    }
 
-            let sidecar = URL(fileURLWithPath: sidecarPath)
-            _ = try createVersionLocked(
-                target: sidecar,
-                feature: feature,
-                containerPath: containerPath,
-                bundleID: bundleID,
-                reason: reason
-            )
-            try writeDataInPlace(Data(), to: sidecar)
+    private func prepareStagedFile(_ data: Data, at staged: URL, template: URL) throws {
+        let path = staged.path
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw BackupError.writeFailed("open staged errno \(errno)") }
+        defer { close(fd) }
+        var t = stat()
+        guard stat(template.path, &t) == 0 else { throw BackupError.writeFailed("stat template failed") }
+        _ = fchmod(fd, t.st_mode & 0o7777)
+        if fchown(fd, t.st_uid, t.st_gid) != 0 && geteuid() == 0 {
+            throw BackupError.writeFailed("cannot preserve owner errno \(errno)")
         }
+        var o = stat()
+        guard fstat(fd, &o) == 0, o.st_uid == t.st_uid || (o.st_uid == geteuid() && t.st_uid == geteuid()) else {
+            throw BackupError.writeFailed("staged owner mismatch")
+        }
+        try pwriteAll(data, to: fd)
+        try fullFsync(fd)
+        guard ftruncate(fd, off_t(data.count)) == 0 else {
+            throw BackupError.writeFailed("ftruncate staged errno \(errno)")
+        }
+        try fullFsync(fd)
     }
 
     func setPinned(_ pinned: Bool, recordID: UUID) throws {
@@ -585,12 +757,17 @@ final class BackupCenter {
         }.sorted { $0.createdAt > $1.createdAt }
     }
 
-    /// Restores every unfinished journal's backup. Returns the restored count.
+    /// Replays unfinished journals through the verified restore path (safe
+    /// non-pretruncating in-place write, MG compatibility hook / basic layout
+    /// check, osBuild check and rollback). Incompatible MG journals fail closed
+    /// and are KEPT on disk for diagnostics. Safe to call once early at launch:
+    /// `BackupCenter.shared.recoverPendingJournals()`.
     @discardableResult
     func recoverPendingJournals() -> Int {
         var restored = 0
         for journal in pendingJournals() {
             guard let record = record(id: journal.backupRecordID) else { continue }
+            guard record.targetPath == (journal.targetPath as NSString).standardizingPath else { continue }
             if (try? restore(record)) != nil {
                 commitJournal(journal.id)
                 restored += 1
@@ -601,9 +778,12 @@ final class BackupCenter {
 
     // MARK: Writing
 
-    /// Writes in place, preserving the target's inode, owner and xattrs.
-    /// Missing targets are created atomically. The caller is responsible for
-    /// having a backup when the target already exists.
+    /// Safe NON-pretruncating in-place write preserving inode, owner, mode
+    /// and xattrs: pwrite from offset 0 -> F_FULLFSYNC (fallback fsync) ->
+    /// ftruncate to exact newSize -> F_FULLFSYNC -> close -> full read-back.
+    /// Never starts with ftruncate(0). Any failure immediately restores the
+    /// in-memory pre-write `originalData` with the same sequence and verifies it.
+    /// Missing targets are created exclusively (O_CREAT|O_EXCL|O_NOFOLLOW).
     func writeDataInPlace(_ data: Data, to target: URL) throws {
         let path = target.standardizedFileURL.path
         var existing = stat()
@@ -616,32 +796,24 @@ final class BackupCenter {
             guard (existing.st_mode & S_IFMT) == S_IFREG else {
                 throw BackupError.targetNotRegularFile(path)
             }
-
-            let descriptor = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
-            guard descriptor >= 0 else {
-                throw BackupError.writeFailed("open \(path) errno \(errno)")
-            }
-            defer { close(descriptor) }
-
-            var opened = stat()
-            guard fstat(descriptor, &opened) == 0,
-                  opened.st_dev == existing.st_dev,
-                  opened.st_ino == existing.st_ino else {
-                throw BackupError.writeFailed("target changed while opening \(path)")
-            }
-
+            let originalData = try readRegularFile(at: target)
             do {
-                try writeAll(data, to: descriptor)
-                guard ftruncate(descriptor, off_t(data.count)) == 0 else {
-                    throw BackupError.writeFailed("truncate \(path) errno \(errno)")
+                try performInPlacePass(data, path: path, device: UInt64(existing.st_dev), inode: UInt64(existing.st_ino))
+                guard try readRegularFile(at: target) == data else {
+                    throw BackupError.readBackMismatch(path)
                 }
-                guard fsync(descriptor) == 0 else {
-                    throw BackupError.writeFailed("fsync \(path) errno \(errno)")
-                }
-            } catch let error as BackupError {
-                throw error
             } catch {
-                throw BackupError.writeFailed(error.localizedDescription)
+                do {
+                    try performInPlacePass(originalData, path: path, device: UInt64(existing.st_dev), inode: UInt64(existing.st_ino))
+                    guard try readRegularFile(at: target) == originalData else {
+                        throw BackupError.readBackMismatch(path)
+                    }
+                } catch let rollbackError {
+                    throw BackupError.restoreFailed(
+                        "write failed (\(error.localizedDescription)) and in-memory rollback failed (\(rollbackError.localizedDescription)) for \(path)"
+                    )
+                }
+                throw error is BackupError ? error : BackupError.writeFailed(error.localizedDescription)
             }
         } else {
             do {
@@ -649,111 +821,223 @@ final class BackupCenter {
                     at: target.deletingLastPathComponent(),
                     withIntermediateDirectories: true
                 )
-                try data.write(to: target, options: .atomic)
             } catch {
-                throw BackupError.writeFailed(error.localizedDescription)
+                throw BackupError.writeFailed("create parent directory failed: \(error.localizedDescription)")
+            }
+            let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+            guard fd >= 0 else { throw BackupError.writeFailed("create \(path) errno \(errno)") }
+            var opened = stat()
+            guard fstat(fd, &opened) == 0 else {
+                close(fd)
+                throw BackupError.writeFailed("fstat new file failed")
+            }
+            let dev = UInt64(opened.st_dev), ino = UInt64(opened.st_ino)
+            close(fd)
+            do {
+                try performInPlacePass(data, path: path, device: dev, inode: ino)
+                guard try readRegularFile(at: target) == data else {
+                    throw BackupError.readBackMismatch(path)
+                }
+            } catch {
+                var now = stat()
+                if lstat(path, &now) == 0, UInt64(now.st_dev) == dev, UInt64(now.st_ino) == ino {
+                    unlink(path)
+                    fsyncDirectory(target.deletingLastPathComponent().path)
+                }
+                throw error is BackupError ? error : BackupError.writeFailed(error.localizedDescription)
             }
         }
     }
 
-    /// Atomic sibling of `writeDataInPlace` for boot-critical system files
-    /// (the MobileGestalt cache). Writes a temp file in the same directory,
-    /// fsyncs it, then rename()s it over the target so an interruption can
-    /// never leave a half-written plist on disk. Mode and ownership are copied
-    /// from the existing file; when the process cannot preserve ownership
-    /// (non-root over a root-owned file) it falls back to the in-place path
-    /// rather than silently changing the owner.
-    func writeDataAtomically(_ data: Data, to target: URL) throws {
-        let path = target.standardizedFileURL.path
-        var existing = stat()
-        guard lstat(path, &existing) == 0 else {
-            try writeDataInPlace(data, to: target)
-            return
-        }
-        guard (existing.st_mode & S_IFMT) == S_IFREG else {
-            throw BackupError.targetNotRegularFile(path)
+    private func performInPlacePass(_ data: Data, path: String, device: UInt64, inode: UInt64) throws {
+        let fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw BackupError.writeFailed("open \(path) errno \(errno)") }
+        defer { close(fd) }
+
+        var opened = stat()
+        guard fstat(fd, &opened) == 0,
+              UInt64(opened.st_dev) == device, UInt64(opened.st_ino) == inode else {
+            throw BackupError.writeFailed("target changed while opening \(path)")
         }
 
-        let directoryURL = target.deletingLastPathComponent()
-        let tempPath = directoryURL.appendingPathComponent(
-            ".3106-\(target.lastPathComponent)-\(UUID().uuidString).tmp"
-        ).path
+        // New bytes land first and hit stable storage before trimming the tail,
+        // so binary-plist trailers are never 0-byte-truncated up front.
+        try pwriteAll(data, to: fd)
+        try fullFsync(fd)
+        guard ftruncate(fd, off_t(data.count)) == 0 else {
+            throw BackupError.writeFailed("ftruncate \(path) errno \(errno)")
+        }
+        try fullFsync(fd)
+    }
+
+    /// Strict atomic replacement for non-MG callers that explicitly request
+    /// it. Creates a private O_CREAT|O_EXCL|O_NOFOLLOW sibling via openat,
+    /// preserves uid/gid/mode/xattrs (failing closed if ownership cannot be
+    /// preserved), F_FULLFSYNCs, renames, fsyncs the parent dir and verifies.
+    /// NEVER falls back to in-place or truncating writes on EPERM/EACCES/rename.
+    /// MobileGestalt callers pass atomicReplace: false to keep its inode.
+    func writeDataAtomically(_ data: Data, to target: URL) throws {
+        let standardized = target.standardizedFileURL
+        let path = standardized.path
+        let parent = standardized.deletingLastPathComponent()
+        var existing = stat()
+        let targetExisted = lstat(path, &existing) == 0
+        var originalData: Data?
+        if targetExisted {
+            guard (existing.st_mode & S_IFMT) != S_IFLNK else { throw BackupError.targetIsSymbolicLink(path) }
+            guard (existing.st_mode & S_IFMT) == S_IFREG else { throw BackupError.targetNotRegularFile(path) }
+            originalData = try readRegularFile(at: standardized)
+        } else {
+            do { try fileManager.createDirectory(at: parent, withIntermediateDirectories: true) }
+            catch { throw BackupError.writeFailed("create parent failed: \(error.localizedDescription)") }
+        }
+
+        let parentPath = parent.path
+        let dirFD = open(parentPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else { throw BackupError.writeFailed("open parent dir errno \(errno)") }
+        defer { close(dirFD) }
+
+        let tempName = ".3106-atomic-\(UUID().uuidString).tmp"
+        let tempPath = parent.appendingPathComponent(tempName).path
+        let fd = openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw BackupError.writeFailed("openat temp errno \(errno)") }
+
+        var tempClosed = false
         var renamed = false
         defer {
-            if !renamed { _ = unlink(tempPath) }
+            if !tempClosed { close(fd) }
+            if !renamed { unlinkat(dirFD, tempName, 0) }
         }
-
-        let mode = existing.st_mode & 0o777
-        let descriptor = open(
-            tempPath,
-            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-            mode
-        )
-        guard descriptor >= 0 else {
-            // The directory may be readable but not writable for this process.
-            // In-place writes still work through an existing writable file, so
-            // preserve the old behavior instead of failing the feature.
-            if errno == EACCES || errno == EPERM {
-                try writeDataInPlace(data, to: target)
-                return
-            }
-            throw BackupError.writeFailed("open temp \(tempPath) errno \(errno)")
-        }
-        defer { close(descriptor) }
 
         do {
-            try writeAll(data, to: descriptor)
-            _ = fchmod(descriptor, mode)
-            _ = fchown(descriptor, existing.st_uid, existing.st_gid)
-            guard fsync(descriptor) == 0 else {
-                throw BackupError.writeFailed("fsync temp errno \(errno)")
-            }
-            var opened = stat()
-            let ownershipPreserved = fstat(descriptor, &opened) == 0
-                && opened.st_uid == existing.st_uid
-                && opened.st_gid == existing.st_gid
-            guard ownershipPreserved else {
-                try writeDataInPlace(data, to: target)
-                return
-            }
-            guard rename(tempPath, path) == 0 else {
-                if errno == EACCES || errno == EPERM || errno == EXDEV {
-                    // Some system-group directories allow writing the existing
-                    // file but not creating/renaming siblings. Fall back rather
-                    // than failing the feature; the journal still covers a
-                    // crash during the in-place pass.
-                    try writeDataInPlace(data, to: target)
-                    return
+            if targetExisted {
+                guard fchmod(fd, existing.st_mode & 0o7777) == 0 else {
+                    throw BackupError.writeFailed("fchmod temp errno \(errno)")
                 }
-                throw BackupError.writeFailed("rename errno \(errno)")
+                let sourceFD = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                if sourceFD >= 0 {
+                    copyXattrs(from: sourceFD, to: fd)
+                    close(sourceFD)
+                }
+                if fchown(fd, existing.st_uid, existing.st_gid) != 0 {
+                    if geteuid() == 0 || existing.st_uid != geteuid() {
+                        throw BackupError.writeFailed("fchown failed; refusing rename errno \(errno)")
+                    }
+                }
+                var after = stat()
+                guard fstat(fd, &after) == 0 else { throw BackupError.writeFailed("fstat temp failed") }
+                guard after.st_uid == existing.st_uid else {
+                    throw BackupError.writeFailed("refusing rename: uid would change from \(existing.st_uid) to \(after.st_uid)")
+                }
+            } else {
+                _ = fchmod(fd, 0o644)
+            }
+
+            try pwriteAll(data, to: fd)
+            guard ftruncate(fd, off_t(data.count)) == 0 else {
+                throw BackupError.writeFailed("ftruncate temp errno \(errno)")
+            }
+            if targetExisted { _ = fchmod(fd, existing.st_mode & 0o7777) }
+            try fullFsync(fd)
+            close(fd); tempClosed = true
+
+            guard rename(tempPath, path) == 0 else {
+                throw BackupError.writeFailed("atomic rename failed errno \(errno)")
             }
             renamed = true
-            let directoryFD = open(directoryURL.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            if directoryFD >= 0 {
-                _ = fsync(directoryFD)
-                close(directoryFD)
+            guard fsync(dirFD) == 0 else {
+                throw BackupError.writeFailed("fsync parent dir errno \(errno)")
             }
-        } catch let error as BackupError {
-            throw error
+            guard try readRegularFile(at: standardized) == data else {
+                throw BackupError.readBackMismatch(path)
+            }
         } catch {
-            throw BackupError.writeFailed(error.localizedDescription)
+            if renamed {
+                if let originalData {
+                    var now = stat()
+                    if lstat(path, &now) == 0 {
+                        try? performInPlacePass(originalData, path: path, device: UInt64(now.st_dev), inode: UInt64(now.st_ino))
+                    }
+                } else {
+                    unlink(path)
+                }
+                fsyncDirectory(parentPath)
+            }
+            throw error is BackupError ? error : BackupError.writeFailed(error.localizedDescription)
         }
     }
 
-    private func writeAll(_ data: Data, to descriptor: Int32) throws {
-        var offset = 0
+    private func fullFsync(_ fd: Int32) throws {
+        if fcntl(fd, F_FULLFSYNC) == 0 { return }
+        guard fsync(fd) == 0 else { throw BackupError.writeFailed("fsync errno \(errno)") }
+    }
+
+    private func pwriteAll(_ data: Data, to fd: Int32) throws {
+        if data.isEmpty { return }
+        var offset: Int = 0
         try data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             while offset < raw.count {
-                let written = write(descriptor, base.advanced(by: offset), raw.count - offset)
-                if written < 0 {
+                let n = pwrite(fd, base.advanced(by: offset), raw.count - offset, off_t(offset))
+                if n < 0 {
                     if errno == EINTR { continue }
-                    throw BackupError.writeFailed("write errno \(errno)")
+                    throw BackupError.writeFailed("pwrite errno \(errno)")
                 }
-                if written == 0 {
-                    throw BackupError.writeFailed("write returned 0")
-                }
-                offset += written
+                if n == 0 { throw BackupError.writeFailed("pwrite returned 0") }
+                offset += n
+            }
+        }
+    }
+
+    private func readRegularFile(at url: URL) throws -> Data {
+        let path = url.standardizedFileURL.path
+        var lst = stat()
+        guard lstat(path, &lst) == 0 else { throw BackupError.targetMissing(path) }
+        guard (lst.st_mode & S_IFMT) != S_IFLNK else { throw BackupError.targetIsSymbolicLink(path) }
+        guard (lst.st_mode & S_IFMT) == S_IFREG else { throw BackupError.targetNotRegularFile(path) }
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw BackupError.writeFailed("read open \(path) errno \(errno)") }
+        defer { close(fd) }
+        var fst = stat()
+        guard fstat(fd, &fst) == 0,
+              fst.st_dev == lst.st_dev, fst.st_ino == lst.st_ino,
+              (fst.st_mode & S_IFMT) == S_IFREG else {
+            throw BackupError.writeFailed("target changed before read \(path)")
+        }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 1_048_576)
+        while true {
+            let n = read(fd, &buf, buf.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw BackupError.writeFailed("read \(path) errno \(errno)")
+            }
+            if n == 0 { break }
+            out.append(contentsOf: buf[0..<n])
+        }
+        return out
+    }
+
+    private func copyXattrs(from src: Int32, to dst: Int32) {
+        let count = flistxattr(src, nil, 0, 0)
+        guard count > 0 else { return }
+        var names = [CChar](repeating: 0, count: count)
+        let readCount = flistxattr(src, &names, count, 0)
+        guard readCount > 0 else { return }
+        var idx = 0
+        while idx < readCount {
+            let name = names.withUnsafeBufferPointer { buffer -> String in
+                String(cString: buffer.baseAddress!.advanced(by: idx))
+            }
+            idx += name.utf8.count + 1
+            let size = fgetxattr(src, name, nil, 0, 0, 0)
+            guard size >= 0 else { continue }
+            if size == 0 {
+                _ = fsetxattr(dst, name, nil, 0, 0, 0)
+            } else {
+                var data = [UInt8](repeating: 0, count: size)
+                let got = fgetxattr(src, name, &data, size, 0, 0)
+                if got >= 0 { _ = fsetxattr(dst, name, data, got, 0, 0) }
             }
         }
     }
@@ -926,9 +1210,12 @@ final class BackupCenter {
 // MARK: - Verified writer
 
 enum VerifiedFileWriter {
-    /// Backs up the current file, writes the new bytes in place, verifies them,
-    /// and returns the pre-write version. Throws before writing if the backup
-    /// cannot be created.
+    /// Backs up the current file, writes via the selected safe pipeline
+    /// (`atomicReplace: false` = non-pretruncating pwrite in place preserving
+    /// inode; `atomicReplace: true` = strict attribute-preserving atomic rename
+    /// with no silent fallback), verifies SHA-256, and on failure rolls back
+    /// directly from the pre-write version payload (committing the journal
+    /// only after rollback itself verifies). Returns the pre-write version.
     @discardableResult
     static func write(
         _ data: Data,
@@ -989,10 +1276,18 @@ enum VerifiedFileWriter {
         } catch {
             if let version {
                 do {
-                    try center.restore(version)
+                    let payload = version.payloadURL(rootURL: center.rootURL)
+                    let originalData = try Data(contentsOf: payload)
+                    guard BackupCenter.hashData(originalData) == version.sha256 else {
+                        throw BackupError.backupVerificationFailed("pre-write version payload hash mismatch")
+                    }
+                    try center.writeDataInPlace(originalData, to: target)
+                    guard try center.hashFile(target) == version.sha256 else {
+                        throw BackupError.readBackMismatch(targetPath)
+                    }
                     if let journalID { center.commitJournal(journalID) }
                 } catch {
-                    // Keep the journal so the next launch can offer recovery.
+                    // Keep the journal so startup recovery can replay it.
                 }
             } else if let journalID {
                 center.commitJournal(journalID)

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// A parsed snapshot of lsd's CSStore2 database (magic `bdsl`).
 ///
@@ -24,13 +25,41 @@ struct LaunchServicesSnapshot: Equatable {
     let mappedContainerCount: Int
     /// Number of decoded names (for diagnostics and layout selection).
     let decodedNameCount: Int
+    /// Extra candidate bundle/container paths from duplicate LS install records.
+    var bundlePathCandidates: [String: [String]] = [:]
+    var containerPathCandidates: [String: [String]] = [:]
 
     func bundleID(forContainerPath path: String) -> String? {
         containerBundleIDs[LaunchServicesStore.canonicalContainerPath(path)]
     }
 
     func containerPath(forBundleID bundleID: String) -> String? {
-        containerPaths.first { containerBundleIDs[$0] == bundleID }
+        var candidates = containerPathCandidates[bundleID] ?? []
+        for path in containerPaths where containerBundleIDs[path] == bundleID
+            && !candidates.contains(path) {
+            candidates.append(path)
+        }
+        return LaunchServicesStore.preferredExistingPath(
+            among: candidates,
+            fileExists: { path in
+                var st = stat()
+                return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+            }
+        ) ?? candidates.first
+    }
+
+    func resolvedBundlePath(forBundleID bundleID: String) -> String? {
+        let candidates = ([bundlePaths[bundleID]].compactMap { $0 }
+            + (bundlePathCandidates[bundleID] ?? [])).reduce(into: [String]()) { acc, item in
+            if !acc.contains(item) { acc.append(item) }
+        }
+        return LaunchServicesStore.preferredExistingBundlePath(
+            among: candidates,
+            fileExists: { path in
+                var st = stat()
+                return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+            }
+        ) ?? bundlePaths[bundleID]
     }
 
     func displayName(forBundleID bundleID: String) -> String? {
@@ -41,6 +70,24 @@ struct LaunchServicesSnapshot: Equatable {
 /// Pure byte-level parser. IO (locating and reading the store) lives in
 /// `ContainerStore` so this file stays testable on macOS.
 enum LaunchServicesStore {
+    static func preferredExistingPath(
+        among candidates: [String],
+        fileExists: (String) -> Bool
+    ) -> String? {
+        for candidate in candidates where !candidate.isEmpty {
+            if fileExists(candidate) { return candidate }
+        }
+        return nil
+    }
+
+    static func preferredExistingBundlePath(
+        among candidates: [String],
+        fileExists: (String) -> Bool
+    ) -> String? {
+        let appBundles = candidates.filter { $0.lowercased().hasSuffix(".app") }
+        return preferredExistingPath(among: appBundles, fileExists: fileExists)
+    }
+
     static let minimumStoreBytes = 0x1000
     static let maximumStoreBytes = 64 * 1024 * 1024
 
@@ -278,6 +325,7 @@ enum LaunchServicesStore {
             var displayNames: [String: String] = [:]
             var bundleNames: [String: String] = [:]
             var bundlePaths: [String: String] = [:]
+            var bundleCandidates: [String: [String]] = [:]
 
             func claim(_ rawPath: String?, _ bundleID: String?, _ kind: String) {
                 guard let rawPath, let bundleID,
@@ -321,13 +369,19 @@ enum LaunchServicesStore {
                     }
                     let appPathRef = records[recordIndex + 4]
                     if appPathRef != 0, appPathRef & 3 == 0,
-                       let appPath = appPathStrings[appPathRef >> 2],
-                       bundlePaths[bundleID] == nil {
+                       let appPath = appPathStrings[appPathRef >> 2] {
                         var clean = appPath.hasSuffix("/") ? String(appPath.dropLast()) : appPath
                         if clean.hasPrefix("/var/") {
                             clean = "/private" + clean
                         }
-                        bundlePaths[bundleID] = clean
+                        if !clean.isEmpty {
+                            var list = bundleCandidates[bundleID] ?? []
+                            if !list.contains(clean), list.count < 8 { list.append(clean) }
+                            bundleCandidates[bundleID] = list
+                            if bundlePaths[bundleID] == nil {
+                                bundlePaths[bundleID] = clean
+                            }
+                        }
                     }
                 }
                 recordIndex += 5
@@ -342,6 +396,11 @@ enum LaunchServicesStore {
                 (containers.count == bestContainers.count && displayCount > bestDisplayCount) {
                 bestContainers = containers
                 bestDisplayCount = displayCount
+                var containerCandidates: [String: [String]] = [:]
+                for path in containers.keys.sorted() {
+                    guard let bid = containers[path] else { continue }
+                    containerCandidates[bid, default: []].append(path)
+                }
                 best = LaunchServicesSnapshot(
                     containerBundleIDs: containers,
                     displayNames: displayNames,
@@ -350,7 +409,9 @@ enum LaunchServicesStore {
                     bundlePaths: bundlePaths,
                     layoutLabel: layout.label,
                     mappedContainerCount: containers.count,
-                    decodedNameCount: displayCount
+                    decodedNameCount: displayCount,
+                    bundlePathCandidates: bundleCandidates,
+                    containerPathCandidates: containerCandidates
                 )
             }
         }
@@ -560,7 +621,8 @@ enum ContainerCatalogBuilder {
     static func build(
         from snapshot: LaunchServicesSnapshot,
         signature: String,
-        osBuild: String
+        osBuild: String,
+        isContainerDirectory: (String) -> Bool = { _ in true }
     ) -> ContainerCatalogSnapshot {
         var seen = Set<String>()
         var entries: [ContainerCatalogEntry] = []
@@ -569,6 +631,7 @@ enum ContainerCatalogBuilder {
         for rawPath in snapshot.containerPaths {
             let path = LaunchServicesStore.canonicalContainerPath(rawPath)
             guard LaunchServicesStore.isDataContainerPath(path),
+                  isContainerDirectory(path),
                   seen.insert(path).inserted,
                   let bundleID = snapshot.bundleID(forContainerPath: path),
                   LaunchServicesStore.looksLikeBundleID(bundleID),

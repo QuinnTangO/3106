@@ -15,6 +15,20 @@ struct MigrationProgressView: View {
 
     var body: some View {
         List {
+            if let notice = taskCenter.pathRefreshNotice {
+                Section {
+                    Label(notice, systemImage: "arrow.triangle.2.circlepath")
+                        .font(.subheadline)
+                        .foregroundStyle(.blue)
+                }
+            }
+            if let error = taskCenter.lastErrorMessage {
+                Section {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.red)
+                }
+            }
             if let receipt = taskCenter.activeReceipt {
                 Section {
                     LabeledContent(language.text("migration.progress.state"),

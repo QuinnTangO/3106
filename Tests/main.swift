@@ -149,6 +149,32 @@ expect(ExploitSupportPolicy.verifiedIOS27BuildGatedRange == "27.3 beta 1",
 expect(ExploitSupportPolicy.verifiedIOS27Builds == ["24C5037i"],
        "policy drift: exactly one 27.3 build is verified (beta 1)")
 
+// iOS 27.3 RC is served by the hotd0g backend (spec 08-00-hotd0g-backend).
+// Same build-gated contract as the worse_query row: only the verified build
+// is accepted, and only on 27.3.0.
+expect(ExploitSupportPolicy.verifiedIOS27HotD0gRange == "27.3 RC",
+       "policy drift: hotd0g range label is 27.3 RC")
+expect(ExploitSupportPolicy.verifiedIOS27HotD0gBuilds == ["24C69"],
+       "policy drift: exactly one 27.3 hotd0g build is verified (RC 24C69)")
+expect(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 0, build: "24C69"),
+       "27.3 RC 24C69 is served by hotd0g")
+expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 0, build: "24C5037i"),
+            "27.3 beta 1 stays on worse_query, not hotd0g")
+expect(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 0, build: "24C5049d"),
+       "27.3 beta 2 is eligible for probe-gated hotd0g")
+expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 0, build: "24Z999"),
+            "27.3 non-24C build stays rejected for hotd0g")
+expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 0),
+            "27.3 hotd0g without build arg must fail closed")
+expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 1, build: "24C69"),
+            "27.3.1 must be rejected even with a whitelisted hotd0g build string")
+expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 2, patch: 0, build: "24C69"),
+            "27.2 stays on worse_query, not hotd0g")
+expect(ExploitSupportPolicy.isSupported(major: 27, minor: 3, patch: 0, build: "24C69"),
+       "27.3 RC 24C69 supported via hotd0g")
+expect(ExploitSupportPolicy.ios27BuildGatedDisplayValue == "27.3 beta 1 · 24C5037i / 27.3 RC · 24C69",
+       "policy drift: 27.3 display value must name both whitelisted builds")
+
 // bad_query range
 expect(ExploitSupportPolicy.supportsBadQuery(major: 26, minor: 0, patch: 0), "26.0 bad_query")
 expect(ExploitSupportPolicy.supportsBadQuery(major: 26, minor: 6, patch: 1), "26.6.1 bad_query")
@@ -160,7 +186,8 @@ expectFalse(ExploitSupportPolicy.supportsWorseQuery(major: 26, minor: 6, patch: 
 expect(ExploitSupportPolicy.supportsWorseQuery(major: 26, minor: 7, patch: 0), "26.7.0 worse_query")
 expect(ExploitSupportPolicy.supportsWorseQuery(major: 26, minor: 7, patch: 2), "26.7.2 worse_query")
 expect(ExploitSupportPolicy.supportsWorseQuery(major: 27, minor: 2, patch: 1), "27.2.1 worse_query")
-expectFalse(ExploitSupportPolicy.supportsWorseQuery(major: 26, minor: 7, patch: 3), "26.7.3 not worse_query")
+expect(ExploitSupportPolicy.supportsWorseQuery(major: 26, minor: 7, patch: 3), "26.7.3 worse_query")
+expectFalse(ExploitSupportPolicy.supportsWorseQuery(major: 26, minor: 7, patch: 4), "26.7.4 not worse_query")
 expect(ExploitSupportPolicy.supportsWorseQuery(major: 27, minor: 0, patch: 0), "27.0 worse_query")
 expect(ExploitSupportPolicy.supportsWorseQuery(major: 27, minor: 2, patch: 0), "27.2 worse_query")
 expect(ExploitSupportPolicy.supportsWorseQuery(major: 27, minor: 3, patch: 0, build: "24C5037i"), "27.3 beta 1 worse_query verified on hardware")
@@ -178,7 +205,7 @@ expectFalse(ExploitSupportPolicy.supportsWorseQuery(major: 28, minor: 0, patch: 
 expect(ExploitSupportPolicy.isSupported(major: 26, minor: 7, patch: 2, build: "any"), "26.7.2 supported")
 expect(ExploitSupportPolicy.isSupported(major: 27, minor: 2, patch: 0, build: "any"), "27.2 supported")
 expect(ExploitSupportPolicy.isSupported(major: 27, minor: 3, patch: 0, build: "24C5037i"), "27.3 beta 1 supported")
-expectFalse(ExploitSupportPolicy.isSupported(major: 27, minor: 3, patch: 0, build: "24C5049d"), "27.3 beta 2 unsupported after Apple patch")
+expect(ExploitSupportPolicy.isSupported(major: 27, minor: 3, patch: 0, build: "24C5049d"), "27.3 beta 2 supported via probe-gated hotd0g")
 expectFalse(ExploitSupportPolicy.isSupported(major: 27, minor: 3, patch: 0, build: "any"), "27.3 unknown build unsupported")
 expectFalse(ExploitSupportPolicy.isSupported(major: 28, minor: 0, patch: 0, build: "any"), "28.0 unsupported")
 expectFalse(ExploitSupportPolicy.isSupported(major: 16, minor: 7, patch: 0, build: "any"), "16.x unsupported")
@@ -875,10 +902,10 @@ do {
            "policy: 27.3 beta 1 verified & supported")
     expectFalse(ExploitSupportPolicy.supportsWorseQuery(major: 27, minor: 3, patch: 0, build: "24C5049d"),
                 "policy: 27.3 beta 2 blocked after Apple patch")
-    expectFalse(ExploitSupportPolicy.isSupported(major: 27, minor: 3, patch: 0, build: "24C5049d"),
-                "policy: 27.3 beta 2 not supported, no experimental fallback")
-    expectFalse(ExploitSupportPolicy.supportsWorseQuery(major: 26, minor: 7, patch: 3),
-                "policy: 26.7.3 beyond worse_query ceiling")
+    expect(ExploitSupportPolicy.isSupported(major: 27, minor: 3, patch: 0, build: "24C5049d"),
+           "policy: 27.3 beta 2 probe-gated hotd0g eligible")
+    expect(ExploitSupportPolicy.supportsWorseQuery(major: 26, minor: 7, patch: 3),
+           "policy: 26.7.3 inside worse_query verified range")
     expect(ExploitSupportPolicy.supportsBadQuery(major: 26, minor: 6, patch: 1),
            "policy: 26.6.1 still bad_query")
     expectFalse(ExploitSupportPolicy.supportsBadQuery(major: 26, minor: 6, patch: 2),
@@ -1856,6 +1883,19 @@ expect(RejectionReason.make(
     major: 17, minor: 7, patch: 9, build: "21H16", osVersion: "iOS 17.7.9 (21H16)"
 ) == nil, "non-A10 + iOS 17.7 has no rejection")
 
+// 27.3 rejection copy must name both whitelisted builds (beta 1 on
+// worse_query / RC on hotd0g) — an unlisted build has to say which builds
+// actually work.
+let ios273Reason = RejectionReason.make(
+    major: 27, minor: 3, patch: 0, build: "24Z999", osVersion: "iOS 27.3 (24Z999)"
+)
+expect(ios273Reason != nil, "27.3 non-24C build yields a rejection reason")
+expect(ios273Reason?.arguments == ["24C5037i, 24C69"],
+       "27.3 rejection names both whitelisted builds")
+expect(RejectionReason.make(
+    major: 27, minor: 3, patch: 0, build: "24C69", osVersion: "iOS 27.3 (24C69)"
+) == nil, "27.3 RC 24C69 is supported via hotd0g")
+
 // MARK: - JailbreakDetector (F-09)
 //
 // Substring matching, not path equality: rootless jailbreaks remap the
@@ -2631,6 +2671,12 @@ expect(FileEditSafetyPolicy.blockedReason(
 expect(FileEditSafetyPolicy.blockedReason(
     for: "/System/Library/CoreServices/SystemVersion.plist"
 ) == "filereplace.blocked.prefix", "system files stay read-only")
+
+runExtraTests_kernel()
+runExtraTests_mg()
+runExtraTests_fs()
+runExtraTests_container()
+runExtraTests_errorCodes()
 
 if failures == 0 {
     print("PASS: \(checks) policy checks")

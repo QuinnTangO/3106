@@ -5,10 +5,13 @@ import Foundation
 /// - `kernel`: iOS 17/18 kernel exploit chain (unchanged from 3105).
 /// - `badQuery`: the original bad_query grant for iOS 26.0–26.6.1.
 /// - `worseQuery`: worse_query sandbox escape for iOS 26.7+ and 27.x.
+/// - `hotd0g`: hotd0g sandbox escape for iOS 27.3 builds past the worse_query
+///   patch (build-gated, spec 08-00-hotd0g-backend).
 enum SandboxBackend: String {
     case kernel
     case badQuery
     case worseQuery
+    case hotd0g
     case unsupported
 
     var displayName: String {
@@ -16,6 +19,7 @@ enum SandboxBackend: String {
         case .kernel: return "kernel"
         case .badQuery: return "bad_query"
         case .worseQuery: return "worse_query"
+        case .hotd0g: return "hotd0g"
         case .unsupported: return "unsupported"
         }
     }
@@ -36,6 +40,9 @@ enum SandboxAccess {
         }
         if ExploitSupportPolicy.supportsWorseQuery(major: v.major, minor: v.minor, patch: v.patch, build: AppInfo.cachedOSBuild) {
             return .worseQuery
+        }
+        if ExploitSupportPolicy.supportsHotD0g(major: v.major, minor: v.minor, patch: v.patch, build: AppInfo.cachedOSBuild) {
+            return .hotd0g
         }
         if ExploitSupportPolicy.supportsBadQuery(major: v.major, minor: v.minor, patch: v.patch) {
             return .badQuery
@@ -60,6 +67,10 @@ enum SandboxAccess {
             return true
         case .worseQuery:
             return AppInfo.versionTuple.major >= 27
+        case .hotd0g:
+            // hotd0g only covers /private/var/mobile/{Containers,Media,Library};
+            // System Data and System Groups live outside that tree.
+            return false
         case .unsupported:
             return false
         }
@@ -118,26 +129,27 @@ enum SandboxAccess {
             }
             return false
         case .worseQuery:
-            guard let group = appGroup,
-                  let groupURL = FileManager.default.containerURL(
-                    forSecurityApplicationGroupIdentifier: group
-                  ) else {
-                log("sandbox: no App Group entitlement — worse_query cannot run")
-                return false
-            }
-            // Exercise the real query path on our own group container first;
-            // the parent container root is not grantable on every iOS 26 build.
-            // The writable grant runs the T-005 write probe, so a read-only
-            // token no longer passes activation (spec D-04).
-            if grant(path: groupURL.path, writable: true) >= 0 {
+            // Probe worse_query itself first (no fallback inside raw helper).
+            if probeWorseQueryRaw() {
+                setHotd0gFallback(active: false, reason: "worse_query probe ok")
                 return true
             }
-            let handle = grant(path: ContainerStore.appDataRoot, writable: true)
-            if handle >= 0 {
+            // worse_query unavailable (unlocked/not run) or failing: try hotd0g
+            // with its own real connect + verified grant probe before calling
+            // the backend usable (spec D-04 multi-backend fallback).
+            if Hotd0gAccess.connect(), Hotd0gAccess.probe() {
+                setHotd0gFallback(
+                    active: true,
+                    reason: "worse_query probe failed; hotd0g connect+probe verified"
+                )
+                log("sandbox: worse_query probe failed — hotd0g fallback verified and active")
                 return true
             }
-            log("sandbox: worse_query probe failed on the App Group and app-data root")
+            setHotd0gFallback(active: false, reason: "worse_query probe failed and hotd0g probe failed")
+            log("sandbox: worse_query probe failed and hotd0g fallback probe failed")
             return false
+        case .hotd0g:
+            return Hotd0gAccess.probe()
         case .unsupported:
             return false
         }
@@ -191,6 +203,7 @@ enum SandboxAccess {
         lastRepairAt = Date()
         let ok = worse_query_reset_access_cache()
         if ok {
+            setHotd0gFallback(active: false, reason: "access cache repaired; retrying worse_query")
             invalidateProbeCache()
             log("sandbox: access cache reset — retrying the grant chain")
         } else {
@@ -199,9 +212,97 @@ enum SandboxAccess {
         return ok
     }
 
+    // MARK: - hotd0g fallback & handle provenance tracking
+
+    private static let fallbackLock = NSLock()
+    private static var hotd0gFallbackActive = false
+    private static var fallbackReason = "none"
+    private static var trackedHotd0gHandles = Set<Int64>()
+
+    private static func setHotd0gFallback(active: Bool, reason: String) {
+        fallbackLock.lock()
+        hotd0gFallbackActive = active
+        fallbackReason = reason
+        fallbackLock.unlock()
+    }
+
+    private static func isHotd0gFallbackActive() -> Bool {
+        fallbackLock.lock()
+        defer { fallbackLock.unlock() }
+        return hotd0gFallbackActive
+    }
+
+    private static func noteHotd0gHandle(_ handle: Int64, reason: String) {
+        fallbackLock.lock()
+        trackedHotd0gHandles.insert(handle)
+        fallbackReason = reason
+        fallbackLock.unlock()
+    }
+
+    static var fallbackDiagnosticSummary: String {
+        fallbackLock.lock()
+        defer { fallbackLock.unlock() }
+        return "active=\(hotd0gFallbackActive ? "yes" : "no"), hotd0gHandles=\(trackedHotd0gHandles.count), reason=\(fallbackReason)"
+    }
+
+    /// Raw worse_query grant with:
+    /// - `-12` (swap lock busy): up to 3 short backoff retries (0.15s/0.3s/0.45s),
+    ///   never repair/reset on lock contention. `grant` callers run on service
+    ///   queues (blocking POSIX grant API already); sleeps are bounded (<1s).
+    /// - `-5` (access cache needs repair): 60s-rate-limited explicit repair once.
+    /// - `-13` (Recover failure): NEVER triggers Reset/repair.
+    private static func worseQueryGrantRaw(path clean: String, writable: Bool) -> Int64 {
+        var pathC = clean.utf8CString.map { Int8($0) }
+        var handle: Int64 = writable ? worse_query_grant_ex(&pathC, 1) : worse_query_grant(&pathC)
+        for delay in [0.15, 0.3, 0.45] where handle == -12 {
+            Thread.sleep(forTimeInterval: delay)
+            pathC = clean.utf8CString.map { Int8($0) }
+            handle = writable ? worse_query_grant_ex(&pathC, 1) : worse_query_grant(&pathC)
+        }
+        // -5 = the App Group's Library/Caches is in a state the swap
+        // cannot start from (or non-regular lock). Repair once (throttled)
+        // and ask again; -13 and -12 intentionally never enter here.
+        if handle == -5, repairAccessCacheIfNeeded() {
+            pathC = clean.utf8CString.map { Int8($0) }
+            handle = writable ? worse_query_grant_ex(&pathC, 1) : worse_query_grant(&pathC)
+        }
+        return handle
+    }
+
+    private static func probeWorseQueryRaw() -> Bool {
+        guard let group = appGroup,
+              let groupURL = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: group
+              ) else {
+            log("sandbox: no App Group entitlement — worse_query cannot run")
+            return false
+        }
+        if worseQueryGrantRaw(path: groupURL.path, writable: true) >= 0 {
+            return true
+        }
+        if worseQueryGrantRaw(path: ContainerStore.appDataRoot, writable: true) >= 0 {
+            return true
+        }
+        return false
+    }
+
+    /// Explicit user-initiated "Reset Access Cache" entry point for Settings /
+    /// Diagnostics UI. Uses the non-destructive quarantine rename in C (no
+    /// removeItem of user data) and clears probe + fallback caches so the next
+    /// probe re-evaluates backends from scratch.
+    @discardableResult
+    static func resetAccessCacheExplicit() -> Bool {
+        let ok = worse_query_reset_access_cache()
+        setHotd0gFallback(active: false, reason: ok ? "manual access-cache reset" : "manual reset failed")
+        invalidateProbeCache()
+        log("sandbox: explicit access cache reset -> \(ok ? "ok" : "FAILED")")
+        return ok
+    }
+
     static func grant(path: String, writable: Bool = false) -> Int64 {
         let clean = path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
         var handle: Int64
+        let recordBackend = backend.displayName
         switch backend {
         case .kernel:
             handle = -1
@@ -209,23 +310,55 @@ enum SandboxAccess {
             var pathC = clean.utf8CString.map { Int8($0) }
             handle = bad_query(&pathC, true, nil, false)
         case .worseQuery:
-            var pathC = clean.utf8CString.map { Int8($0) }
-            // writable=true routes through grant_ex so a read-only token can
-            // no longer fake a successful grant (spec D-03.3/D-04).
-            handle = writable ? worse_query_grant_ex(&pathC, 1) : worse_query_grant(&pathC)
-            // -5 = the App Group's Library/Caches is in a state the swap
-            // cannot start from. Repair once (throttled) and ask again.
-            if handle == -5, repairAccessCacheIfNeeded() {
-                pathC = clean.utf8CString.map { Int8($0) }
-                handle = writable ? worse_query_grant_ex(&pathC, 1) : worse_query_grant(&pathC)
+            let canon = Hotd0gAccess.canonicalPrivatePath(clean)
+            // If session probe already proved hotd0g works and worse_query
+            // failed, try verified hotd0g first for hotd0g-supported roots.
+            if isHotd0gFallbackActive(), Hotd0gAccess.isSupportedGrantPath(canon) {
+                let hd = Hotd0gAccess.grant(path: canon, writable: writable)
+                if hd >= 0 {
+                    noteHotd0gHandle(hd, reason: "fallback active; hotd0g grant ok")
+                    SandboxDiagnostics.record(code: hd, path: clean, backend: "hotd0g(fallback)")
+                    return hd
+                }
             }
+
+            handle = worseQueryGrantRaw(path: clean, writable: writable)
+            if handle < 0 {
+                // Non-container Library/Media paths cannot be served by
+                // worse_query's class-7 group Caches token; also fall back on
+                // hotd0g-capable devices / active fallback sessions. Fallback
+                // NEVER triggers a Caches reset and verifies via hotd0g's own
+                // open/write probe before returning >= 0.
+                let nonContainer = Hotd0gAccess.isNonContainerLibraryOrMedia(canon)
+                let supportsHD = ExploitSupportPolicy.supportsHotD0g(
+                    major: AppInfo.versionTuple.major,
+                    minor: AppInfo.versionTuple.minor,
+                    patch: AppInfo.versionTuple.patch,
+                    build: AppInfo.cachedOSBuild
+                )
+                if (nonContainer || supportsHD || isHotd0gFallbackActive()),
+                   Hotd0gAccess.connect() {
+                    let hd = Hotd0gAccess.grant(path: canon, writable: writable)
+                    if hd >= 0 {
+                        noteHotd0gHandle(
+                            hd,
+                            reason: "worse_query returned \(handle); hotd0g verified grant for \(canon.prefix(80))"
+                        )
+                        SandboxDiagnostics.record(code: hd, path: clean, backend: "hotd0g(fallback)")
+                        return hd
+                    }
+                }
+            }
+        case .hotd0g:
+            handle = Hotd0gAccess.grant(path: clean, writable: writable)
+            if handle >= 0 { noteHotd0gHandle(handle, reason: "hotd0g primary grant") }
         case .unsupported:
             handle = -1
         }
         // Diagnostics-only side effect (spec 02-00-ios27-grant-hardening):
         // the ~20 call sites keep treating the return value as opaque, so
         // failures surface here instead of being swallowed upstream.
-        SandboxDiagnostics.record(code: handle, path: clean, backend: backend.displayName)
+        SandboxDiagnostics.record(code: handle, path: clean, backend: recordBackend)
         return handle
     }
 
@@ -277,7 +410,14 @@ enum SandboxAccess {
         case .kernel:
             return try body()
         case .badQuery:
-            _ = grant(path: directory)
+            let handle = grant(path: directory, writable: writable)
+            guard handle >= 0 else {
+                throw GrantFailure.denied(
+                    code: handle,
+                    path: directory,
+                    backend: SandboxBackend.badQuery.displayName
+                )
+            }
             return try body()
         case .worseQuery:
 #if os(iOS)
@@ -292,6 +432,18 @@ enum SandboxAccess {
             _ = grant(path: directory, writable: writable)
             return try body()
 #endif
+        case .hotd0g:
+            // hotd0g grants are verified inside Hotd0gAccess.grant. A failed
+            // grant MUST throw — body() never runs without sandbox access.
+            let handle = grant(path: directory, writable: writable)
+            guard handle >= 0 else {
+                throw GrantFailure.denied(
+                    code: handle,
+                    path: directory,
+                    backend: SandboxBackend.hotd0g.displayName
+                )
+            }
+            return try body()
         case .unsupported:
             throw GrantFailure.denied(
                 code: -1,
@@ -303,6 +455,15 @@ enum SandboxAccess {
 
     static func release(_ handle: Int64) {
         guard handle >= 0 else { return }
+        // Release by token provenance, not current backend: a handle obtained
+        // via hotd0g fallback must never be passed to worse_query_release.
+        fallbackLock.lock()
+        let isHotd0g = trackedHotd0gHandles.remove(handle) != nil
+        fallbackLock.unlock()
+        if isHotd0g {
+            Hotd0gAccess.release(handle)
+            return
+        }
         switch backend {
         case .kernel:
             break
@@ -310,6 +471,8 @@ enum SandboxAccess {
             bad_query_release(handle)
         case .worseQuery:
             worse_query_release(handle)
+        case .hotd0g:
+            Hotd0gAccess.release(handle)
         case .unsupported:
             break
         }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Classification used by the MobileGestalt boot-safety gate.
 ///
@@ -128,11 +129,117 @@ enum GestaltBootSafetyPolicy {
         return .runtime
     }
 
-    /// Field-editor protection: boot identity keys, the artwork container and
-    /// regulatory model metadata may not be edited or removed through the
-    /// generic field editor.
+    // MARK: - Field editor blacklist
+
+    static let siriModeKey = "a3n5T9sFtlyQ74NEp9ESxg"
+    static let deviceClassKey = "+3Uf0Pm5F8Xy7Onyvko0vA"
+
+    /// iPadOS / Medusa CacheExtra keys other than the classified Stage Manager
+    /// bit. Erosion issue #106 documents infinite respring loops for these.
+    static let iPadOSExtraKeys: Set<String> = [
+        "uKc7FPnEO++lVhHWHFlGbQ",
+        "mG0AnH/Vy1veoqoLRAIgTA",
+        "UCG5MkVahJxG1YULbbd5Bg",
+        "ZYqko/XM5zD3XBfN5RmaXA",
+        "nVh/gwNpy7Jv1NOk00CMrw",
+    ]
+
+    /// RF calibration keys (WSKU, antenna SKU, baseband SKU) and non-cache
+    /// keys that trip iOS 27's boot-time cache validation when injected.
+    static let radioAndNonCacheKeys: Set<String> = [
+        "gD8SNRcHQeIxCAvsp+2vjA",
+        "sFTm4FEVKVfdZ0ChdwQY1g",
+        "91LyMcx4z1w3SGVeqteMnA",
+        "zHeENZu+wbg7PUprwNwBWg", // non-cache RegionInfo (field/import only)
+        "0L5PkT61qoH1b/B1USWqjQ",
+    ]
+
+    static let hardFieldDeniedKeys: Set<String> = Set([
+        siriModeKey,
+        deviceClassKey,
+        CapabilityKey.internalInstall,
+        CapabilityKey.internalBuild,
+        CapabilityKey.internalSettings,
+        CapabilityKey.srd,
+    ])
+        .union(iPadOSExtraKeys)
+
+    /// Literal CacheData slot keys that must never be injected or edited as
+    /// CacheExtra values. Boot-capability slots are handled by `decide` below.
+    static let cacheDataSlotOnlyKeys: Set<String> = [
+        "iyfxmLogGVIaH7aEgqwcIA", "4snMZS8LJkSctKypt2m+xA", "hiHut/WR+B9Lx/vd0WyeNg",
+        "aVL5GE3tx0LSCI/ErfrJGA", "X6NGcYcvHmbqlR8hLXASJA", "/EVOCjM/Nmb2roP5ebtEFA",
+        "gQDt76Te0SPw7N8oTLrBFw", "4fh9efw4o1yaFqkXNCXoeA", "HCzWusHQwZDea6nNhaKndw",
+        "6IejgN+1Fmu5/QrZFOIeNw", "yhHcB0iH0d1XzPO/CFd3ow", "CwvKxM2cEogD3p+HYgaW0Q",
+        "cT44WE1EohiwRzhsZ8xEsw", "yZf3GTRMGTuwSV/lD7Cagw", "P4ZJVy/zYuLy4ejRKP+0DA",
+        "bGUN8lS6sYzy3xhePubp8A", "Bim3FC83Te8QX1kfSpqYKQ", "dI30ovtFUIeLioNQKDMbGQ",
+        "m9ORTKMgu9A+zF+A61Zz5A", "Lcu6Zck+C/+AMO8qULacDw", "JkZlE8z9YwHjE1hnbMhcgA",
+        "SjQQ07G8UacM7E69G7dPbg", "YlK+0xmxNWhNn/+r8SM8kA", "1eBwtCIwbIDdC80wiyzfow",
+        "lyJZrSDc8J8eQ5Zb7A1Rvw", "V9pLLbPQhyb75bbdTioZVw", "green-tea", "not-green-tea", "wapi",
+    ]
+
+    /// Hard identity / corruption blacklist for presets and baseline restore.
     static func isProtectedFieldKey(_ key: String) -> Bool {
-        IdentityKey.all.contains(key) || classify(key) == .identity
+        IdentityKey.all.contains(key)
+            || classify(key) == .identity
+            || hardFieldDeniedKeys.contains(key)
+            || key == "gD8SNRcHQeIxCAvsp+2vjA"
+            || key == "sFTm4FEVKVfdZ0ChdwQY1g"
+            || key == "91LyMcx4z1w3SGVeqteMnA"
+    }
+
+    /// Complete field-editor write deny set (adds non-cache keys, CacheData
+    /// slot literals and `hardFieldDeniedKeys`). Ordinary runtime keys stay
+    /// editable when the key already exists and its type is preserved.
+    static func isFieldEditorBlockedKey(_ key: String) -> Bool {
+        isProtectedFieldKey(key)
+            || cacheDataSlotOnlyKeys.contains(key)
+            || key == "zHeENZu+wbg7PUprwNwBWg"
+            || key == "0L5PkT61qoH1b/B1USWqjQ"
+    }
+
+    /// Field-editor removal policy: identity, boot capabilities, region
+    /// triplet keys and dangerous/non-cache keys may never be deleted here.
+    /// Only ordinary runtime leftovers may be removed (UI still confirms).
+    static func canRemoveFieldKey(_ key: String) -> Bool {
+        guard !isFieldEditorBlockedKey(key), classify(key) == .runtime else { return false }
+        let regionKeys: Set<String> = [
+            "h63QSdBCiT/z0WU6rdQv6Q", // country / regionCode
+            "zHeENZu+wbg7PUprwNwBWg", // regionInfo
+            "yK+xavymRGZ3xWc1tb8XDg", // legacyRegionInfo (RegionInfoFromSysconfig)
+            "97JDvERpVwO+GHtthIh7hA", // modelNumber
+        ]
+        return !regionKeys.contains(key)
+    }
+
+    /// Pure field-editor value decision. New keys (`exists == false`) and
+    /// protected/blacklisted keys are denied; boot capabilities go through
+    /// `decide` with a real Boolean direction; runtime keys use value rules.
+    static func decideFieldEdit(
+        key: String,
+        exists: Bool,
+        currentValue: Bool?,
+        requested: Bool,
+        valueIsBoolean: Bool,
+        machine: String,
+        osMajor: Int
+    ) -> GestaltBootDecision {
+        guard exists else { return .deny(.unverifiedCapability) }
+        if isProtectedFieldKey(key) || isFieldEditorBlockedKey(key) {
+            return .deny(.identityKey)
+        }
+        switch classify(key) {
+        case .identity:
+            return .deny(.identityKey)
+        case .bootCapability:
+            guard valueIsBoolean else { return .deny(.unverifiedCapability) }
+            return decide(
+                key: key, machine: machine, osMajor: osMajor,
+                currentValue: currentValue, requested: requested
+            )
+        case .runtime:
+            return .allow
+        }
     }
 
     // MARK: - Decisions
@@ -140,8 +247,10 @@ enum GestaltBootSafetyPolicy {
     /// Decision for a boolean toggle (preset engine / CacheData slot).
     ///
     /// `currentValue` is the value read from CacheExtra or the CacheData slot
-    /// before the write; `nil` means the value could not be resolved (invalid
-    /// slot or absent key). Absent/invalid slots are fail-closed for enabling.
+    /// before the write; it may already be polluted by an older tool. An ON
+    /// value is only kept ON when the capability is verified for this exact
+    /// machine and OS — dirty `currentValue == true` is never treated as proof
+    /// of native support. Turning OFF is always allowed.
     static func decide(
         key: String,
         machine: String,
@@ -153,12 +262,13 @@ enum GestaltBootSafetyPolicy {
         case .identity:
             return .deny(.identityKey)
         case .runtime:
-            return .allow
+            return isProtectedFieldKey(key) && isFieldEditorBlockedKey(key)
+                ? .deny(.identityKey) : .allow
         case .bootCapability:
-            // Turning a capability OFF is always recovery-safe, and leaving
-            // an already-native capability ON is a no-op.
+            if hardFieldDeniedKeys.contains(key) {
+                return !requested && currentValue == true ? .allow : .deny(.unverifiedCapability)
+            }
             if !requested { return .allow }
-            if currentValue == true { return .allow }
             return isVerifiedCapability(key, machine: machine, osMajor: osMajor)
                 ? .allow : .deny(.unverifiedCapability)
         }
@@ -168,6 +278,9 @@ enum GestaltBootSafetyPolicy {
     /// Identity keys are never writable; capability slots are boolean-only,
     /// so changing their shape is refused as well.
     static func decideValueWrite(key: String) -> GestaltBootDecision {
+        if hardFieldDeniedKeys.contains(key) || isProtectedFieldKey(key) {
+            return .deny(.identityKey)
+        }
         switch classify(key) {
         case .identity: return .deny(.identityKey)
         case .bootCapability: return .deny(.unverifiedCapability)
@@ -280,42 +393,376 @@ enum GestaltBootSafetyPolicy {
 
 // MARK: - Raw editor path guard
 
-/// Path guard for the generic Hex / Plist editors. MobileGestalt and the
-/// configuration-profile plists have dedicated audited pipelines; the raw
-/// editors must never bypass them (a one-byte edit to the MG cache is a
-/// white-apple path). Returns the localization key of the refusal reason.
+/// Path guard for the generic Hex / Plist editors and file manager. Returns
+/// localization keys of refusal reasons (`nil` when the target is allowed).
+/// Both the lexical `/var`-normalized spelling and the symlink-resolved
+/// canonical path are checked, so `..` and symlink escapes cannot bypass the
+/// SystemGroup / prefix rules. Known protected inodes are also refused so a
+/// hard-link alias cannot be edited in place.
 enum FileEditSafetyPolicy {
-    static func blockedReason(for rawPath: String) -> String? {
-        var path = (rawPath as NSString).standardizingPath.lowercased()
-        if path == "/var" || path.hasPrefix("/var/") {
-            path = "/private" + path
-        }
+    private struct DeviceInode: Hashable {
+        let device: UInt64
+        let inode: UInt64
+    }
 
-        let systemGroup = "/private/var/containers/shared/systemgroup"
-        if path == systemGroup || path.hasPrefix(systemGroup + "/") {
-            return "filereplace.blocked.prefix"
-        }
+    private static let registryLock = NSLock()
+    private static var additionalProtectedPaths: Set<String> = []
+    private static var additionalProtectedPrefixes: Set<String> = []
+    private static var protectedInodes: Set<DeviceInode> = []
 
-        let blockedNames: Set<String> = [
-            "com.apple.mobilegestalt.plist",
-            "cloudconfigurationdetails.plist",
-            "shareddeviceconfiguration.plist",
-            "keychain-2.db",
-            "truststore.sqlite3",
-        ]
-        if blockedNames.contains((path as NSString).lastPathComponent) {
-            return "filereplace.blocked.file_name"
+    /// Registers live MG cache paths (and optional directory prefixes) plus
+    /// their current `(st_dev, st_ino)` identities for hard-link protection.
+    static func registerAdditionalProtectedPaths(_ paths: [String]) {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        for raw in paths {
+            let canonical = canonicalizedPath(raw)
+            additionalProtectedPaths.insert(canonical.lowercased())
+            additionalProtectedPaths.insert(normalizedLexical(canonical).lowercased())
+            var info = stat()
+            if stat(canonical, &info) == 0 || stat(raw, &info) == 0 {
+                protectedInodes.insert(DeviceInode(device: UInt64(info.st_dev), inode: UInt64(info.st_ino)))
+                if (info.st_mode & S_IFMT) == S_IFDIR {
+                    additionalProtectedPrefixes.insert(canonical.lowercased())
+                }
+            }
         }
+    }
 
-        let blockedPrefixes = [
-            "/system", "/private/preboot", "/usr", "/bin", "/sbin", "/dev",
-            "/private/var/keychains", "/private/var/db", "/private/var/mobileasset",
-        ]
-        for prefix in blockedPrefixes
-        where path == prefix || path.hasPrefix(prefix + "/") {
-            return "filereplace.blocked.prefix"
+    static func isProtectedInode(device: UInt64, inode: UInt64) -> Bool {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        return protectedInodes.contains(DeviceInode(device: device, inode: inode))
+    }
+
+    /// Resolves existing ancestors via `realpath(3)`, folds `.` and `..`,
+    /// maps `/var` to `/private/var` and strips trailing slashes. Never empty.
+    static func canonicalizedPath(_ rawPath: String) -> String {
+        guard !rawPath.isEmpty, rawPath.count <= 8192, !rawPath.contains("\0") else {
+            return "/"
+        }
+        if let direct = realpathAlloc(rawPath) {
+            return tidyCanonical(direct)
+        }
+        // Incremental component walk: resolve each existing prefix via realpath
+        // immediately (so a subsequent `..` refers to the symlink's physical
+        // parent), and fold `..` over non-existent prefixes without relying on
+        // NSString.deletingLastPathComponent on `..` tails. Bounded depth.
+        var parts: [String] = []
+        var steps = 0
+        for raw in rawPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init) {
+            steps += 1
+            guard steps <= 1024 else { break }
+            if raw.isEmpty || raw == "." { continue }
+            if raw == ".." {
+                if !parts.isEmpty { parts.removeLast() }
+                continue
+            }
+            parts.append(raw)
+            let candidate = "/" + parts.joined(separator: "/")
+            if let real = realpathAlloc(candidate) {
+                parts = real.split(separator: "/").map(String.init)
+            }
+        }
+        return tidyCanonical("/" + parts.joined(separator: "/"))
+    }
+
+    /// Refuses container roots, container structure directories, system
+    /// Library roots and 3106's own backup directories. Ordinary files inside
+    /// `Documents` (e.g. `.../Documents/config.plist`) return `nil`.
+    static func protectedContainerFolderReason(for rawPath: String) -> String? {
+        let candidates = [rawPath, canonicalizedPath(rawPath)]
+        for candidate in candidates {
+            let p = normalizedLexical(candidate).lowercased()
+            let components = p.split(separator: "/").map(String.init)
+
+            // App / shared container roots: .../<kind>/<UUID>
+            if containerRootKind(components) != nil {
+                return "filereplace.blocked.container_root"
+            }
+
+            if let docsIndex = components.lastIndex(of: "documents") {
+                let tail = Array(components[docsIndex...])
+                let isAppContainerDoc = components.contains("application") || components.contains("containers")
+                if isAppContainerDoc && tail == ["documents"] {
+                    return "filereplace.blocked.container_structure"
+                }
+            }
+            for i in components.indices where components[i] == "library" {
+                let tail = Array(components[i...])
+                if tail == ["library"] || tail == ["library", "preferences"] {
+                    return "filereplace.blocked.container_structure"
+                }
+            }
+
+            let systemRoots = [
+                "/private/var/mobile/library",
+                "/private/var/mobile/library/preferences",
+                "/private/var/mobile/containers/data/application",
+                "/private/var/mobile/containers/shared/appgroup",
+            ]
+            if systemRoots.contains(p) {
+                return "filereplace.blocked.prefix"
+            }
+
+            if p.contains("/3106/backups")
+                || p.hasSuffix("/3106/backups")
+                || p.contains("/3106/fullbackups")
+                || p.contains("/library/application support/3106") {
+                return "filereplace.blocked.backup_directory"
+            }
         }
         return nil
+    }
+
+    /// Optional convenience for system-file writers: same guard as raw editors.
+    static func blockedSystemWriteReason(for rawPath: String) -> String? {
+        blockedReason(for: rawPath) ?? protectedContainerFolderReason(for: rawPath)
+    }
+
+    static func blockedReason(for rawPath: String) -> String? {
+        let canonical = canonicalizedPath(rawPath)
+        let lexical = normalizedLexical(rawPath)
+        for candidate in [lexical, canonical] {
+            let path = candidate.lowercased()
+            let systemGroup = "/private/var/containers/shared/systemgroup"
+            if path == systemGroup || path.hasPrefix(systemGroup + "/") {
+                return "filereplace.blocked.prefix"
+            }
+
+            let blockedNames: Set<String> = [
+                "com.apple.mobilegestalt.plist",
+                "cloudconfigurationdetails.plist",
+                "shareddeviceconfiguration.plist",
+                "iomobilegraphicsfamily.plist",
+                "keychain-2.db",
+                "truststore.sqlite3",
+            ]
+            if blockedNames.contains((path as NSString).lastPathComponent) {
+                return "filereplace.blocked.file_name"
+            }
+
+            let blockedPrefixes = [
+                "/system", "/private/preboot", "/usr", "/bin", "/sbin", "/dev",
+                "/private/var/keychains", "/private/var/db", "/private/var/mobileasset",
+            ]
+            for prefix in blockedPrefixes
+            where path == prefix || path.hasPrefix(prefix + "/") {
+                return "filereplace.blocked.prefix"
+            }
+
+            let criticalFiles = [
+                "/private/var/mobile/library/preferences/com.apple.springboard.plist",
+                "/private/var/mobile/library/preferences/com.apple.backboardd.plist",
+            ]
+            if criticalFiles.contains(path) {
+                return "filereplace.blocked.file_name"
+            }
+
+            registryLock.lock()
+            let exactPaths = additionalProtectedPaths
+            let prefixes = additionalProtectedPrefixes
+            registryLock.unlock()
+            if exactPaths.contains(path) {
+                return "filereplace.blocked.file_name"
+            }
+            for prefix in prefixes where path.hasPrefix(prefix + "/") {
+                return "filereplace.blocked.prefix"
+            }
+
+            var info = stat()
+            if stat(candidate, &info) == 0 {
+                if isProtectedInode(device: UInt64(info.st_dev), inode: UInt64(info.st_ino)) {
+                    return "filereplace.blocked.file_name"
+                }
+            }
+        }
+        return protectedContainerFolderReason(for: rawPath)
+    }
+
+    // MARK: - Path internals
+
+    private static func realpathAlloc(_ path: String) -> String? {
+        guard let resolved = path.withCString({ realpath($0, nil) }) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    private static func normalizedLexical(_ path: String) -> String {
+        var p = (path as NSString).standardizingPath
+        if p.isEmpty { p = "/" }
+        if !p.hasPrefix("/") {
+            p = "/" + p
+        }
+        // Fold `..` manually as NSString.standardizingPath does not resolve
+        // above an unresolved non-existent component on every platform.
+        var parts: [String] = []
+        for part in p.split(separator: "/").map(String.init) {
+            if part == "." { continue }
+            if part == ".." { if !parts.isEmpty { parts.removeLast() }; continue }
+            parts.append(part)
+        }
+        p = "/" + parts.joined(separator: "/")
+        if p == "/var" || p.hasPrefix("/var/") { p = "/private" + p }
+        while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+        return p.isEmpty ? "/" : p
+    }
+
+    private static func tidyCanonical(_ path: String) -> String {
+        let n = normalizedLexical(path)
+        return n.isEmpty ? "/" : n
+    }
+
+    private static func containerRootKind(_ components: [String]) -> String? {
+        guard let last = components.last, UUID(uuidString: last) != nil else { return nil }
+        let parent = components.count >= 2 ? components[components.count - 2] : ""
+        let grand = components.count >= 3 ? components[components.count - 3] : ""
+        if (parent == "application" || parent == "appgroup") &&
+            (grand == "data" || grand == "shared" || grand == "bundle") {
+            return parent
+        }
+        return nil
+    }
+}
+
+// MARK: - Physical hardware identity rescue (pure policy)
+
+/// Computes the safe 4-key hardware identity restoration set from independent
+/// physical sources (`sysctl hw.machine`, libirecovery board/CPU tables, and a
+/// baseline snapshot cross-checked against them). Never trusts a `.original`
+/// snapshot whose `ProductType` disagrees with physical `hw.machine`, and never
+/// touches `CacheUUID` / `CacheVersion` / `CacheData`.
+enum GestaltPhysicalIdentityPolicy {
+    static let identityKeys: Set<String> = [
+        GestaltBootSafetyPolicy.IdentityKey.productType,
+        GestaltBootSafetyPolicy.IdentityKey.boardConfig,
+        GestaltBootSafetyPolicy.IdentityKey.cpuType,
+        GestaltBootSafetyPolicy.IdentityKey.modelNumber,
+    ]
+
+    private static let physicalBoards: [String: String] = [
+        "iPhone12,1":"N104AP", "iPhone12,3":"D421AP", "iPhone12,5":"D431AP", "iPhone12,8":"D79AP",
+        "iPhone13,1":"D52GAP", "iPhone13,2":"D53GAP", "iPhone13,3":"D53PAP", "iPhone13,4":"D54PAP",
+        "iPhone14,2":"D63AP", "iPhone14,3":"D64AP", "iPhone14,4":"D16AP", "iPhone14,5":"D17AP",
+        "iPhone14,6":"D49AP", "iPhone14,7":"D27AP", "iPhone14,8":"D28AP",
+        "iPhone15,2":"D73AP", "iPhone15,3":"D74AP", "iPhone15,4":"D37AP", "iPhone15,5":"D38AP",
+        "iPhone16,1":"D83AP", "iPhone16,2":"D84AP",
+        "iPhone17,1":"D93AP", "iPhone17,2":"D94AP", "iPhone17,3":"D47AP", "iPhone17,4":"D48AP", "iPhone17,5":"V59AP",
+        "iPhone18,1":"V53AP", "iPhone18,2":"V54AP", "iPhone18,3":"V57AP", "iPhone18,4":"D23AP", "iPhone18,5":"V159AP",
+        "iPhone19,2":"V63AP", "iPhone19,3":"V64AP", "iPhone19,4":"V68AP", "iPhone19,7":"V64SAP",
+        "iPad8,1":"J317AP", "iPad8,2":"J317XAP", "iPad8,3":"J318AP", "iPad8,4":"J318XAP",
+        "iPad8,5":"J320AP", "iPad8,6":"J320XAP", "iPad8,7":"J321AP", "iPad8,8":"J321XAP",
+        "iPad8,9":"J417AP", "iPad8,10":"J418AP", "iPad8,11":"J420AP", "iPad8,12":"J421AP",
+        "iPad11,1":"J210AP", "iPad11,2":"J211AP", "iPad11,3":"J217AP", "iPad11,4":"J218AP",
+        "iPad11,6":"J171AAP", "iPad11,7":"J172AAP",
+        "iPad12,1":"J181AP", "iPad12,2":"J182AP",
+        "iPad13,1":"J307AP", "iPad13,2":"J308AP", "iPad13,18":"J271AP", "iPad13,19":"J272AP",
+        "iPad13,4":"J517AP", "iPad13,5":"J517XAP", "iPad13,6":"J518AP", "iPad13,7":"J518XAP",
+        "iPad13,8":"J522AP", "iPad13,9":"J522XAP", "iPad13,10":"J523AP", "iPad13,11":"J523XAP",
+        "iPad13,16":"J407AP", "iPad13,17":"J408AP",
+        "iPad14,1":"J310AP", "iPad14,2":"J311AP",
+        "iPad14,3":"J617AP", "iPad14,4":"J618AP", "iPad14,5":"J620AP", "iPad14,6":"J621AP",
+        "iPad14,8":"J507AP", "iPad14,9":"J508AP", "iPad14,10":"J537AP", "iPad14,11":"J538AP",
+        "iPad15,3":"J607AP", "iPad15,4":"J608AP", "iPad15,5":"J637AP", "iPad15,6":"J638AP",
+        "iPad15,7":"J481AP", "iPad15,8":"J482AP",
+        "iPad16,1":"J410AP", "iPad16,2":"J411AP", "iPad16,3":"J717AP", "iPad16,4":"J718AP",
+        "iPad16,5":"J720AP", "iPad16,6":"J721AP", "iPad16,8":"J707AP", "iPad16,9":"J708AP",
+        "iPad16,10":"J737AP", "iPad16,11":"J738AP",
+        "iPad17,1":"J817AP", "iPad17,2":"J818AP", "iPad17,3":"J820AP", "iPad17,4":"J821AP",
+        "iPad19,1":"J510AP", "iPad19,2":"J511AP",
+    ]
+
+    static func physicalBoard(for machine: String, sysctlModel: String? = nil) -> String? {
+        if let known = physicalBoards[machine] { return known }
+        if let model = sysctlModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           model.hasSuffix("AP"), model.count >= 4, model.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            return model
+        }
+        return nil
+    }
+
+    static func physicalCPU(for machine: String) -> String? {
+        let digits = machine.drop(while: { !$0.isNumber }).prefix(while: { $0.isNumber })
+        let family = Int(digits)
+        if machine.hasPrefix("iPhone") {
+            switch family {
+            case 12: return "t8030"
+            case 13: return "t8101"
+            case 14: return "t8110"
+            case 15: return "t8120"
+            case 16: return "t8130"
+            case 17: return "t8140"
+            case 18: return "t8150"
+            case 19: return "t8160"
+            default: return nil
+            }
+        }
+        if machine.hasPrefix("iPad") {
+            switch family {
+            case 8: return "t8027"
+            case 11: return "t8020"
+            case 12: return "t8030"
+            case 13: return ["iPad13,1", "iPad13,2", "iPad13,18", "iPad13,19"].contains(machine) ? "t8101" : "t8103"
+            case 14: return ["iPad14,1", "iPad14,2"].contains(machine) ? "t8110" : "t8112"
+            case 15: return ["iPad15,7", "iPad15,8"].contains(machine) ? "t8120" : "t8122"
+            case 16: return ["iPad16,1", "iPad16,2"].contains(machine) ? "t8130" : "t8132"
+            case 17: return "t8142"
+            case 19: return "t8160"
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    /// Returns values to write and the root with ONLY the 4 identity keys in
+    /// `CacheExtra` replaced. Preserves current `CacheUUID`, `CacheVersion`
+    /// and `CacheData` byte-for-byte. Baseline values are used for `ModelNumber`
+    /// (and missing board/CPU) only when baseline `ProductType` matches physical
+    /// `hw.machine` and its board does not contradict the physical board.
+    static func prepareIdentityRestore(
+        currentRoot: [String: Any],
+        physicalProduct: String,
+        physicalBoard: String?,
+        physicalCPU: String?,
+        trustedBaselineRoot: [String: Any]?
+    ) -> (root: [String: Any], values: [String: String])? {
+        guard !physicalProduct.isEmpty, var extra = currentRoot["CacheExtra"] as? [String: Any] else {
+            return nil
+        }
+        let baselineExtra = trustedBaselineRoot?["CacheExtra"] as? [String: Any]
+        let baselineMatches: Bool = {
+            guard let baselineExtra else { return false }
+            guard (baselineExtra[GestaltBootSafetyPolicy.IdentityKey.productType] as? String) == physicalProduct else {
+                return false
+            }
+            if let physicalBoard,
+               let baselineBoard = baselineExtra[GestaltBootSafetyPolicy.IdentityKey.boardConfig] as? String {
+                return baselineBoard == physicalBoard
+            }
+            return true
+        }()
+
+        let board = physicalBoard
+            ?? (baselineMatches ? baselineExtra?[GestaltBootSafetyPolicy.IdentityKey.boardConfig] as? String : nil)
+        let cpu = physicalCPU
+            ?? (baselineMatches ? baselineExtra?[GestaltBootSafetyPolicy.IdentityKey.cpuType] as? String : nil)
+        guard let board, !board.isEmpty, let cpu, !cpu.isEmpty else { return nil }
+
+        var values: [String: String] = [
+            GestaltBootSafetyPolicy.IdentityKey.productType: physicalProduct,
+            GestaltBootSafetyPolicy.IdentityKey.boardConfig: board,
+            GestaltBootSafetyPolicy.IdentityKey.cpuType: cpu,
+        ]
+        if baselineMatches,
+           let model = baselineExtra?[GestaltBootSafetyPolicy.IdentityKey.modelNumber] as? String,
+           model.range(of: "^A[0-9]{4}$", options: .regularExpression) != nil {
+            values[GestaltBootSafetyPolicy.IdentityKey.modelNumber] = model
+        }
+
+        for (key, value) in values { extra[key] = value }
+        var result = currentRoot
+        result["CacheExtra"] = extra
+        return (result, values)
     }
 }
 

@@ -1,24 +1,35 @@
 import Foundation
 import Darwin
+import ObjectiveC
 
-struct LimitedCleanerUsage: Equatable {
+struct LimitedCleanerUsage: Equatable, Codable {
     let cacheBytes: Int64
     let temporaryBytes: Int64
     let removableItemCount: Int
     /// Directories skipped because they contain `.erosion_adlock`. Their
     /// contents are deliberately excluded from every byte total.
     let lockedDirectoryCount: Int
+    /// True when one or more subtree walks hit the entry/time budget and the
+    /// totals are partial (never written into `CleanerMeasureCache`).
+    let isBudgetLimited: Bool
+    /// Scan-time resolved `(dev, ino)` identities keyed by allowlist relative
+    /// path, re-verified before any dirfd deletion runs.
+    let targetIdentities: [String: CleanerSafetyPolicy.FileIdentitySnapshot]
 
     init(
         cacheBytes: Int64,
         temporaryBytes: Int64,
         removableItemCount: Int,
-        lockedDirectoryCount: Int = 0
+        lockedDirectoryCount: Int = 0,
+        isBudgetLimited: Bool = false,
+        targetIdentities: [String: CleanerSafetyPolicy.FileIdentitySnapshot] = [:]
     ) {
         self.cacheBytes = cacheBytes
         self.temporaryBytes = temporaryBytes
         self.removableItemCount = removableItemCount
         self.lockedDirectoryCount = lockedDirectoryCount
+        self.isBudgetLimited = isBudgetLimited
+        self.targetIdentities = targetIdentities
     }
 
     static let empty = LimitedCleanerUsage(
@@ -26,6 +37,21 @@ struct LimitedCleanerUsage: Equatable {
         temporaryBytes: 0,
         removableItemCount: 0
     )
+
+    enum CodingKeys: String, CodingKey {
+        case cacheBytes, temporaryBytes, removableItemCount, lockedDirectoryCount
+        case isBudgetLimited, targetIdentities
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cacheBytes = try c.decode(Int64.self, forKey: .cacheBytes)
+        self.temporaryBytes = try c.decode(Int64.self, forKey: .temporaryBytes)
+        self.removableItemCount = try c.decode(Int.self, forKey: .removableItemCount)
+        self.lockedDirectoryCount = try c.decodeIfPresent(Int.self, forKey: .lockedDirectoryCount) ?? 0
+        self.isBudgetLimited = try c.decodeIfPresent(Bool.self, forKey: .isBudgetLimited) ?? false
+        self.targetIdentities = try c.decodeIfPresent([String: CleanerSafetyPolicy.FileIdentitySnapshot].self, forKey: .targetIdentities) ?? [:]
+    }
 
     var totalBytes: Int64 {
         cacheBytes + temporaryBytes
@@ -40,19 +66,23 @@ struct LimitedCleanerResult: Equatable {
     /// Top-level items skipped because their subtree contains a
     /// `.erosion_adlock` lock directory.
     let skippedProtectedItemCount: Int
+    /// Apps skipped because a live process for their bundle ID was detected.
+    let skippedRunningAppCount: Int
 
     init(
         before: LimitedCleanerUsage,
         after: LimitedCleanerUsage,
         removedItemCount: Int,
         failedItemCount: Int,
-        skippedProtectedItemCount: Int = 0
+        skippedProtectedItemCount: Int = 0,
+        skippedRunningAppCount: Int = 0
     ) {
         self.before = before
         self.after = after
         self.removedItemCount = removedItemCount
         self.failedItemCount = failedItemCount
         self.skippedProtectedItemCount = skippedProtectedItemCount
+        self.skippedRunningAppCount = skippedRunningAppCount
     }
 
     var freedBytes: Int64 {
@@ -62,6 +92,65 @@ struct LimitedCleanerResult: Equatable {
 
 enum LimitedCleanerError: Error, Equatable {
     case unsafeContainerRoot
+    case protectedBundle
+    case targetOutsideAllowedScope
+}
+
+/// Running-app probe via FrontBoardServices `FBSSystemService -pidForApplication:`
+/// (same approach as WQManager `wq_process_lookup`). Never kills processes.
+enum AppRunStateProbe {
+    private typealias SharedServiceFn = @convention(c) (AnyClass, Selector) -> AnyObject?
+    private typealias PIDForAppFn = @convention(c) (AnyObject, Selector, NSString) -> Int32
+
+    private struct Bridge {
+        let service: AnyObject
+        let pidSelector: Selector
+        let pidFn: PIDForAppFn
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cachedBridge: Bridge?
+    nonisolated(unsafe) private static var didResolveBridge = false
+
+    private static func resolveBridge() -> Bridge? {
+        lock.lock()
+        defer { lock.unlock() }
+        if didResolveBridge { return cachedBridge }
+        didResolveBridge = true
+
+        let handle = dlopen(
+            "/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",
+            RTLD_LAZY | RTLD_LOCAL
+        )
+        guard handle != nil,
+              let serviceClass: AnyClass = NSClassFromString("FBSSystemService") else {
+            return nil
+        }
+        let sharedSelector = NSSelectorFromString("sharedService")
+        let pidSelector = NSSelectorFromString("pidForApplication:")
+        guard let metaClass = object_getClass(serviceClass) else { return nil }
+        let sharedIMP = class_getMethodImplementation(metaClass, sharedSelector)
+        guard sharedIMP != nil else { return nil }
+        let sharedFn = unsafeBitCast(sharedIMP, to: SharedServiceFn.self)
+        guard let service = sharedFn(serviceClass, sharedSelector),
+              service.responds(to: pidSelector) else { return nil }
+        let pidIMP = class_getMethodImplementation(serviceClass, pidSelector)
+        guard pidIMP != nil else { return nil }
+        cachedBridge = Bridge(
+            service: service,
+            pidSelector: pidSelector,
+            pidFn: unsafeBitCast(pidIMP, to: PIDForAppFn.self)
+        )
+        return cachedBridge
+    }
+
+    /// Returns true ONLY when the service positively reports a live pid > 0.
+    /// When FrontBoardServices is unavailable the probe answers `false` (matching
+    /// upstream behavior of never blocking cleaning on an unanswerable query).
+    static func isRunning(bundleID: String) -> Bool {
+        guard !bundleID.isEmpty, let bridge = resolveBridge() else { return false }
+        return bridge.pidFn(bridge.service, bridge.pidSelector, bundleID as NSString) > 0
+    }
 }
 
 enum LimitedCleanerService {
@@ -73,11 +162,10 @@ enum LimitedCleanerService {
 
     /// Budgeted-walk limits (WQManager parity): a single relative directory
     /// walk stops after this many entries or this many seconds, whichever
-    /// comes first, and reports what it measured so far. Oversized apps get a
-    /// partial (understated) size on first pass; the mtime-keyed incremental
-    /// cache finishes catching up on later passes without blocking the list.
+    /// comes first, and reports what it measured so far.
     static let measureBudgetEntries = 12_000
     static let measureBudgetSeconds: TimeInterval = 0.25
+    static let maximumCleanDepth = 128
 
     /// Result of a budgeted walk: totals plus whether the budget ran out.
     struct BudgetedMeasure {
@@ -101,7 +189,8 @@ enum LimitedCleanerService {
 
     static func scan(
         containerURL: URL,
-        rootValidator: ContainerRootValidator
+        rootValidator: ContainerRootValidator,
+        bundleID: String? = nil
     ) throws -> LimitedCleanerUsage {
         let root = containerURL.standardizedFileURL
         guard root.path.hasPrefix("/"),
@@ -109,24 +198,41 @@ enum LimitedCleanerService {
               rootValidator(root) else {
             throw LimitedCleanerError.unsafeContainerRoot
         }
+        guard let canonicalRoot = CleanerSafetyPolicy.normalizedCleanerPath(root.path),
+              CleanerSafetyPolicy.isUserApplicationContainerRoot(canonicalRoot) else {
+            throw LimitedCleanerError.unsafeContainerRoot
+        }
+        if let bundleID, !CleanerSafetyPolicy.isThirdPartyCleanableBundle(bundleID) {
+            throw LimitedCleanerError.protectedBundle
+        }
 
         let containerGrant = ContainerStore.grantContainerAccess(root.path)
         defer { SandboxAccess.release(containerGrant) }
         var targetGrants: [Int64] = []
         defer {
-            for targetGrant in targetGrants { SandboxAccess.release(targetGrant) }
+            for targetGrant in targetGrants {
+                SandboxAccess.release(targetGrant)
+            }
+        }
+        for relative in allowedRelativeDirectories {
+            let targetPath = (canonicalRoot as NSString).appendingPathComponent(relative)
+            let targetGrant = ContainerStore.grantContainerAccess(targetPath)
+            if targetGrant >= 0 { targetGrants.append(targetGrant) }
         }
 
         let keys: [URLResourceKey] = [
             .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .isDirectoryKey
         ]
 
-        // Budgeted walk (WQManager parity): stop after the entry or time
-        // budget so one huge app cannot stall the whole list. The result is
-        // cached keyed by directory mtime; a changed directory re-walks.
+        var identities: [String: CleanerSafetyPolicy.FileIdentitySnapshot] = [:]
         func measure(_ relative: String) -> BudgetedMeasure {
+            let targetPath = (canonicalRoot as NSString).appendingPathComponent(relative)
+            let identity = CleanerSafetyPolicy.FileIdentitySnapshot.captureResolved(atPath: targetPath)
+            if identity.existed { identities[relative] = identity }
+
+            // Only trust the exact-size cache when it was computed completely.
             if let cached = CleanerMeasureCache.cachedUsage(
-                containerPath: root.path,
+                containerPath: canonicalRoot,
                 relativePath: relative
             ) {
                 let bytes = relative == "Library/Caches"
@@ -137,366 +243,301 @@ enum LimitedCleanerService {
                     lockedDirectories: cached.lockedDirectoryCount
                 )
             }
-
-            let url = relative.split(separator: "/").reduce(root) { current, part in
-                current.appendingPathComponent(String(part), isDirectory: true)
-            }
-            let grant = ContainerStore.grantContainerAccess(url.path)
-            if grant >= 0 { targetGrants.append(grant) }
-
-            // Sample the directory mtime BEFORE walking (ContainerSizeMeter
-            // parity): a store() that stats after the walk binds any file
-            // written mid-walk to an mtime its measured bytes never had,
-            // and the stale total then never re-measures.
-            let preWalkMTime = CleanerMeasureCache.directoryMTime(atPath: url.path)
-
+            let preWalkMTime = CleanerMeasureCache.directoryMTime(atPath: targetPath)
+            let url = URL(fileURLWithPath: targetPath, isDirectory: true)
             var bytes: Int64 = 0
             var files = 0
-            var visited = 0
-            var exhausted = false
             var lockedDirectories = 0
-            let startedAt = Date()
-            guard FileManager.default.fileExists(atPath: url.path),
-                  let enumerator = FileManager.default.enumerator(
-                    at: url,
-                    includingPropertiesForKeys: keys,
-                    options: [],
-                    errorHandler: { failedURL, error in
-                        log(
-                            "cleaner: enumerate failed \(failedURL.path) " +
-                                "error=\(error.localizedDescription)"
-                        )
-                        return true
-                    }
-                  ) else {
+            var exhausted = false
+            let deadline = Date().addingTimeInterval(measureBudgetSeconds)
+
+            guard let enumerator = FileManager.default.enumerator(
+                at: url,
+                includingPropertiesForKeys: keys,
+                options: [],
+                errorHandler: { _, _ in true }
+            ) else {
                 return BudgetedMeasure(bytes: 0, files: 0, budgetExhausted: false, lockedDirectories: 0)
             }
 
-            for case let item as URL in enumerator {
-                visited += 1
-                if visited % 256 == 0 {
-                    if visited >= measureBudgetEntries
-                        || Date().timeIntervalSince(startedAt) >= measureBudgetSeconds {
-                        exhausted = true
-                        log(
-                            "cleaner: measure budget hit \(url.path) " +
-                                "entries=\(visited) bytes=\(bytes)"
-                        )
-                        break
-                    }
+            while let item = enumerator.nextObject() as? URL {
+                if files >= measureBudgetEntries || Date() >= deadline {
+                    exhausted = true
+                    break
                 }
-                let values = try? item.resourceValues(forKeys: Set(keys))
-                if values?.isSymbolicLink == true {
+                guard let values = try? item.resourceValues(forKeys: Set(keys)) else { continue }
+                if values.isSymbolicLink == true {
                     enumerator.skipDescendants()
                     continue
                 }
-                if values?.isDirectory == true {
-                    // A locked ad directory protects its whole subtree from
-                    // measurement; never count bytes the cleaner must skip.
+                if values.isDirectory == true {
                     if AdLockSentinel.hasSentinelDirectly(under: item.path) {
-                        enumerator.skipDescendants()
                         lockedDirectories += 1
+                        enumerator.skipDescendants()
                     }
                     continue
                 }
-                // The sentinel itself is a 0-byte marker, never a removable item.
-                if item.lastPathComponent == AdLockSentinel.fileName {
+                guard values.isRegularFile == true else {
+                    enumerator.skipDescendants()
                     continue
                 }
-                guard values?.isRegularFile == true else { continue }
-                bytes += max(0, Int64(values?.fileSize ?? 0))
+                bytes += Int64(values.fileSize ?? 0)
                 files += 1
             }
             log("cleaner: measured \(url.path) bytes=\(bytes) files=\(files) exhausted=\(exhausted)")
             if !exhausted, let preWalkMTime {
                 CleanerMeasureCache.store(
-                    containerPath: root.path,
+                    containerPath: canonicalRoot,
                     relativePath: relative,
                     bytes: bytes,
                     files: files,
                     directoryMTime: preWalkMTime,
-                    lockedDirectories: lockedDirectories
+                    lockedDirectories: lockedDirectories,
+                    isBudgetLimited: false
+                )
+            } else if exhausted {
+                CleanerMeasureCache.store(
+                    containerPath: canonicalRoot,
+                    relativePath: relative,
+                    bytes: bytes,
+                    files: files,
+                    directoryMTime: preWalkMTime,
+                    lockedDirectories: lockedDirectories,
+                    isBudgetLimited: true
                 )
             }
             return BudgetedMeasure(
-                bytes: bytes,
-                files: files,
-                budgetExhausted: exhausted,
-                lockedDirectories: lockedDirectories
+                bytes: bytes, files: files,
+                budgetExhausted: exhausted, lockedDirectories: lockedDirectories
             )
         }
 
-        // Use FileManager enumeration instead of openat(O_NOFOLLOW): apps
-        // commonly make Library/Caches a symlink, which the old walker
-        // rejected as ELOOP and reported as an empty target.
-        let cache = measure("Library/Caches")
+        let caches = measure("Library/Caches")
         let temporary = measure("tmp")
         return LimitedCleanerUsage(
-            cacheBytes: cache.bytes,
+            cacheBytes: caches.bytes,
             temporaryBytes: temporary.bytes,
-            removableItemCount: cache.files + temporary.files,
-            lockedDirectoryCount: cache.lockedDirectories + temporary.lockedDirectories
+            removableItemCount: caches.files + temporary.files,
+            lockedDirectoryCount: caches.lockedDirectories + temporary.lockedDirectories,
+            isBudgetLimited: caches.budgetExhausted || temporary.budgetExhausted,
+            targetIdentities: identities
         )
     }
 
     static func clean(
         containerURL: URL,
-        rootValidator: ContainerRootValidator
+        rootValidator: ContainerRootValidator,
+        bundleID: String? = nil,
+        expectedTargetIdentities: [String: CleanerSafetyPolicy.FileIdentitySnapshot]? = nil
     ) throws -> LimitedCleanerResult {
-        let before = try scan(containerURL: containerURL, rootValidator: rootValidator)
         let root = containerURL.standardizedFileURL
         guard root.path.hasPrefix("/"),
               root.path != "/",
               rootValidator(root) else {
             throw LimitedCleanerError.unsafeContainerRoot
         }
+        guard let canonicalRoot = CleanerSafetyPolicy.normalizedCleanerPath(root.path),
+              CleanerSafetyPolicy.isUserApplicationContainerRoot(canonicalRoot) else {
+            throw LimitedCleanerError.unsafeContainerRoot
+        }
+        if let bundleID {
+            guard CleanerSafetyPolicy.isThirdPartyCleanableBundle(bundleID) else {
+                throw LimitedCleanerError.protectedBundle
+            }
+            // Skip live apps — never kill them, never delete their open cache/SQLite files.
+            if AppRunStateProbe.isRunning(bundleID: bundleID) {
+                log("cleaner: skipped running app \(bundleID)")
+                return LimitedCleanerResult(
+                    before: .empty,
+                    after: .empty,
+                    removedItemCount: 0,
+                    failedItemCount: 0,
+                    skippedProtectedItemCount: 0,
+                    skippedRunningAppCount: 1
+                )
+            }
+        }
 
-        let containerGrant = ContainerStore.grantContainerAccess(root.path)
-        defer { SandboxAccess.release(containerGrant) }
+        let before = try scan(
+            containerURL: containerURL,
+            rootValidator: rootValidator,
+            bundleID: bundleID
+        )
+        CleanerMeasureCache.removeAll(underContainerPath: canonicalRoot)
+
+        // Keep symlink-grants active for the entire removal pass.
         var targetGrants: [Int64] = []
         defer {
             for targetGrant in targetGrants { SandboxAccess.release(targetGrant) }
         }
-
-        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
-        var removed = 0
-        var failed = 0
-        var skipped = 0
-
-        // Safety policy pre-flight (CleanerSafetyPolicy): the container root
-        // and both planned targets must pass the protected-path blacklist and
-        // component-level symlink checks before anything is deleted.
-        for relative in allowedRelativeDirectories {
-            guard let planned = CleanerSafetyPolicy.PlannedTarget.build(
-                containerRoot: root.path,
-                relativePath: relative
-            ) else {
-                failed += 1
-                log("cleaner: policy rejected malformed target \(relative) in \(root.path)")
-                continue
-            }
-            switch CleanerSafetyPolicy.checkTarget(planned, snapshot: nil) {
-            case .allowed:
-                continue
-            case .rejected(let reason):
-                failed += 1
-                log("cleaner: policy rejected \(planned.absolutePath) reason=\(reason)")
-            }
-        }
-        guard failed == 0 else {
-            throw LimitedCleanerError.unsafeContainerRoot
-        }
-
-        for relative in allowedRelativeDirectories {
-            let target = relative.split(separator: "/").reduce(root) { current, part in
-                current.appendingPathComponent(String(part), isDirectory: true)
-            }
-            let grant = ContainerStore.grantContainerAccess(target.path)
+        let allowedPrefixes = CleanerSafetyPolicy.normalizedNonOverlappingSubroots(
+            allowedRelativeDirectories.map { (canonicalRoot as NSString).appendingPathComponent($0) }
+        )
+        for prefix in allowedPrefixes {
+            let grant = ContainerStore.grantContainerAccess(prefix)
             if grant >= 0 { targetGrants.append(grant) }
-            guard FileManager.default.fileExists(atPath: target.path) else { continue }
-
-            // `Library/Caches` is often a symlink. Only follow it when the
-            // resolved target stays inside the app container. isPath
-            // canonicalizes /var <-> /private/var on both sides (issue #3).
-            let resolvedTarget = target.resolvingSymlinksInPath().standardizedFileURL
-            let inside = LaunchServicesStore.isPath(
-                resolvedTarget.path,
-                containedIn: resolvedRoot.path
-            )
-            guard inside else {
-                failed += 1
-                log(
-                    "cleaner: refusing symlink outside container " +
-                        "\(target.path) -> \(resolvedTarget.path)"
-                )
-                continue
-            }
-
-            let children = (try? FileManager.default.contentsOfDirectory(
-                at: target,
-                includingPropertiesForKeys: [.isSymbolicLinkKey],
-                options: []
-            )) ?? []
-            for child in children {
-                // TOCTOU guard: re-verify the child still resolves inside the
-                // container immediately before deletion (a symlink swapped in
-                // between listing and removal is refused here).
-                let resolvedChild = child.resolvingSymlinksInPath().standardizedFileURL
-                let childInside = LaunchServicesStore.isPath(
-                    resolvedChild.path,
-                    containedIn: resolvedRoot.path
-                )
-                guard childInside else {
-                    failed += 1
-                    log(
-                        "cleaner: refusing child outside container " +
-                            "\(child.path) -> \(resolvedChild.path)"
-                    )
-                    continue
-                }
-                if child.lastPathComponent == AdLockSentinel.fileName ||
-                   AdLockSentinel.containsLockedDirectory(inSubtree: child.path) {
-                    // Never remove a sentinel, and never let removeItem descend
-                    // into a subtree that contains one.
-                    skipped += 1
-                    log("cleaner: skipped ad-locked subtree \(child.path)")
-                    continue
-                }
-                do {
-                    try FileManager.default.removeItem(at: child)
-                    removed += 1
-                } catch {
-                    failed += 1
-                    log(
-                        "cleaner: remove failed \(child.path) " +
-                            "error=\(error.localizedDescription)"
-                    )
-                }
-            }
-            log("cleaner: removed=\(removed) failed=\(failed) under \(target.path)")
         }
 
-        let after = try scan(containerURL: containerURL, rootValidator: rootValidator)
+        var summary = RemovalSummary()
+        try withValidatedRootDescriptor(canonicalRoot, rootValidator: rootValidator) { rootFD in
+            for relative in allowedRelativeDirectories {
+                let components = relative.split(separator: "/").map(String.init)
+                guard let targetPath = normalizedSubPath(root: canonicalRoot, relative: relative),
+                      CleanerSafetyPolicy.isAllowedCleanerTargetPath(
+                          targetPath,
+                          allowedRootPrefixes: allowedPrefixes
+                      ) else {
+                    summary.failedItemCount += 1
+                    continue
+                }
+                let baseTarget = CleanerSafetyPolicy.PlannedTarget.build(
+                    containerRoot: canonicalRoot,
+                    relativePath: relative,
+                    bundleID: bundleID
+                )
+                guard let baseTarget,
+                      CleanerSafetyPolicy.checkTarget(baseTarget, snapshot: nil) == .allowed else {
+                    summary.failedItemCount += 1
+                    continue
+                }
+
+                // (dev, ino) re-verification: directory replaced since scan is refused.
+                let currentIdentity = CleanerSafetyPolicy.FileIdentitySnapshot.captureResolved(atPath: targetPath)
+                if let expected = expectedTargetIdentities?[relative] {
+                    guard expected.existed == currentIdentity.existed else {
+                        summary.failedItemCount += 1
+                        continue
+                    }
+                    if expected.existed, expected != currentIdentity {
+                        summary.failedItemCount += 1
+                        log("cleaner: identity changed for \(targetPath), refusing clean")
+                        continue
+                    }
+                }
+                guard currentIdentity.existed else { continue }
+
+                // Open the directory itself (never following a symlink at open time).
+                // If Caches is an in-container symlink (validated by checkTarget above),
+                // open its resolved path and verify the opened inode matches (dev, ino).
+                let openPath: String
+                var lst = stat()
+                if lstat(targetPath, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFLNK {
+                    let resolved = (targetPath as NSString).resolvingSymlinksInPath
+                    let resolvedRoot = (canonicalRoot as NSString).resolvingSymlinksInPath
+                    guard LaunchServicesStore.isPath(resolved, containedIn: resolvedRoot) else {
+                        summary.failedItemCount += 1
+                        continue
+                    }
+                    openPath = resolved
+                } else {
+                    openPath = targetPath
+                }
+
+                let childFD = openPath.withCString {
+                    open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+                }
+                guard childFD >= 0 else {
+                    summary.failedItemCount += 1
+                    continue
+                }
+                var openedStat = stat()
+                guard fstat(childFD, &openedStat) == 0,
+                      (openedStat.st_mode & S_IFMT) == S_IFDIR,
+                      UInt64(openedStat.st_dev) == UInt64(currentIdentity.device),
+                      UInt64(openedStat.st_ino) == UInt64(currentIdentity.inode) else {
+                    close(childFD)
+                    summary.failedItemCount += 1
+                    continue
+                }
+                // Empty relative path never deletes the target root itself — only its contents.
+                _ = components
+                removeDirectoryContents(
+                    childFD,
+                    currentPath: openPath,
+                    summary: &summary,
+                    depth: 0
+                )
+                close(childFD)
+            }
+        }
+
+        let after = (try? scan(
+            containerURL: containerURL,
+            rootValidator: rootValidator,
+            bundleID: bundleID
+        )) ?? before
         return LimitedCleanerResult(
             before: before,
             after: after,
-            removedItemCount: removed,
-            failedItemCount: failed,
-            skippedProtectedItemCount: skipped
+            removedItemCount: summary.removedItemCount,
+            failedItemCount: summary.failedItemCount,
+            skippedProtectedItemCount: summary.skippedProtectedItemCount
         )
     }
+
+    private static func normalizedSubPath(root: String, relative: String) -> String? {
+        CleanerSafetyPolicy.normalizedCleanerPath((root as NSString).appendingPathComponent(relative))
+    }
+
+    // MARK: - Descriptor-relative traversal (O_NOFOLLOW + openat/unlinkat)
 
     private static func withValidatedRootDescriptor<T>(
         _ rawURL: URL,
         rootValidator: ContainerRootValidator,
         operation: (Int32) throws -> T
     ) throws -> T {
-        guard rawURL.isFileURL else { throw LimitedCleanerError.unsafeContainerRoot }
-        let root = rawURL.standardizedFileURL
+        try withValidatedRootDescriptor(rawURL.path, rootValidator: rootValidator, operation: operation)
+    }
+
+    private static func withValidatedRootDescriptor<T>(
+        _ rawPath: String,
+        rootValidator: ContainerRootValidator,
+        operation: (Int32) throws -> T
+    ) throws -> T {
+        let root = URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL
         guard root.path.hasPrefix("/"),
               root.path != "/",
               rootValidator(root) else {
             throw LimitedCleanerError.unsafeContainerRoot
         }
-
-        // iOS 26/27: the cleaner opens the container root directly, so the
-        // sandbox grant must be active for the whole scan/removal pass.
-        let grant = ContainerStore.grantContainerAccess(root.path)
-        defer { SandboxAccess.release(grant) }
-
-        // worse_query grants are path-scoped. Grant the two measured targets
-        // explicitly, mirroring WQ Files' wq_grant(dir) before measuring.
-        var targetGrants: [Int64] = []
-        defer {
-            for targetGrant in targetGrants { SandboxAccess.release(targetGrant) }
-        }
-        for relative in allowedRelativeDirectories {
-            let targetURL = relative.split(separator: "/").reduce(root) { url, part in
-                url.appendingPathComponent(String(part), isDirectory: true)
-            }
-            let targetGrant = ContainerStore.grantContainerAccess(targetURL.path)
-            if targetGrant >= 0 { targetGrants.append(targetGrant) }
-        }
-
-        let descriptor = open(
-            root.path,
-            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
-        )
+        let descriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
         guard descriptor >= 0 else { throw LimitedCleanerError.unsafeContainerRoot }
         defer { close(descriptor) }
         return try operation(descriptor)
     }
 
-    private static func scanAllowedDirectory(
-        components: [String],
-        rootDescriptor: Int32
-    ) -> ScanSummary {
-        guard let directoryDescriptor = openDirectory(
-            components: components,
-            relativeTo: rootDescriptor
-        ) else {
-            log("cleaner: open failed \(components.joined(separator: "/")) errno=\(errno)")
-            return .empty
-        }
-        defer { close(directoryDescriptor) }
-        return scanDirectory(directoryDescriptor)
-    }
-
-    private static func openDirectory(
-        components: [String],
-        relativeTo rootDescriptor: Int32
-    ) -> Int32? {
-        var currentDescriptor = dup(rootDescriptor)
-        guard currentDescriptor >= 0 else { return nil }
-
-        for component in components {
-            let nextDescriptor = component.withCString {
-                openat(
-                    currentDescriptor,
-                    $0,
-                    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
-                )
-            }
-            close(currentDescriptor)
-            guard nextDescriptor >= 0 else { return nil }
-            currentDescriptor = nextDescriptor
-        }
-        return currentDescriptor
-    }
-
-    private static func scanDirectory(_ directoryDescriptor: Int32) -> ScanSummary {
-        var result = ScanSummary.empty
-        forEachEntry(in: directoryDescriptor) { name, information in
-            switch information.st_mode & S_IFMT {
-            case S_IFREG:
-                if name == AdLockSentinel.fileName { return }
-                result.bytes += max(0, Int64(information.st_size))
-                result.itemCount += 1
-            case S_IFDIR:
-                let childDescriptor = name.withCString {
-                    openat(
-                        directoryDescriptor,
-                        $0,
-                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
-                    )
-                }
-                guard childDescriptor >= 0 else { return }
-                if AdLockSentinel.hasSentinel(inDirectoryDescriptor: childDescriptor) {
-                    result.lockedDirectoryCount += 1
-                    close(childDescriptor)
-                    return
-                }
-                let nested = scanDirectory(childDescriptor)
-                close(childDescriptor)
-                result.bytes += nested.bytes
-                result.itemCount += nested.itemCount
-                result.lockedDirectoryCount += nested.lockedDirectoryCount
-            default:
-                // Symbolic links, sockets and device nodes are never followed or counted.
-                break
-            }
-        }
-        return result
-    }
-
     private static func removeDirectoryContents(
         _ directoryDescriptor: Int32,
-        summary: inout RemovalSummary
+        currentPath: String,
+        summary: inout RemovalSummary,
+        depth: Int
     ) {
+        guard depth < maximumCleanDepth else {
+            summary.failedItemCount += 1
+            log("cleaner: maximum clean depth reached at \(currentPath)")
+            return
+        }
         forEachEntry(in: directoryDescriptor) { name, information in
-            switch information.st_mode & S_IFMT {
-            case S_IFREG:
-                if name == AdLockSentinel.fileName {
-                    summary.skippedProtectedItemCount += 1
-                    return
-                }
-                let result = name.withCString { unlinkat(directoryDescriptor, $0, 0) }
-                if result == 0 {
+            guard name != AdLockSentinel.fileName else {
+                summary.skippedProtectedItemCount += 1
+                return
+            }
+            let format = information.st_mode & S_IFMT
+            let childPath = (currentPath as NSString).appendingPathComponent(name)
+            switch format {
+            case S_IFLNK:
+                // Unlink the link itself only — never follow, never recurse.
+                if name.withCString({ unlinkat(directoryDescriptor, $0, 0) }) == 0 {
                     summary.removedItemCount += 1
-                } else if errno != ENOENT {
+                } else {
                     summary.failedItemCount += 1
                 }
             case S_IFDIR:
+                guard !AdLockSentinel.containsLockedDirectory(inSubtree: childPath) else {
+                    summary.skippedProtectedItemCount += 1
+                    log("cleaner: skipped ad-locked subtree \(childPath)")
+                    return
+                }
                 let childDescriptor = name.withCString {
                     openat(
                         directoryDescriptor,
@@ -505,30 +546,44 @@ enum LimitedCleanerService {
                     )
                 }
                 guard childDescriptor >= 0 else {
-                    if errno != ENOENT && errno != ELOOP {
-                        summary.failedItemCount += 1
-                    }
+                    summary.failedItemCount += 1
                     return
                 }
                 if AdLockSentinel.hasSentinel(inDirectoryDescriptor: childDescriptor) {
-                    close(childDescriptor)
                     summary.skippedProtectedItemCount += 1
+                    close(childDescriptor)
                     return
                 }
-                removeDirectoryContents(childDescriptor, summary: &summary)
-                close(childDescriptor)
-
-                let result = name.withCString {
-                    unlinkat(directoryDescriptor, $0, AT_REMOVEDIR)
+                var preDelete = stat()
+                guard fstat(childDescriptor, &preDelete) == 0,
+                      preDelete.st_dev == information.st_dev,
+                      preDelete.st_ino == information.st_ino else {
+                    close(childDescriptor)
+                    summary.failedItemCount += 1
+                    return
                 }
-                if result != 0,
-                   errno != ENOENT,
-                   errno != ENOTEMPTY {
+                removeDirectoryContents(
+                    childDescriptor,
+                    currentPath: childPath,
+                    summary: &summary,
+                    depth: depth + 1
+                )
+                close(childDescriptor)
+                if name.withCString({ unlinkat(directoryDescriptor, $0, AT_REMOVEDIR) }) != 0 {
+                    // Non-empty (skipped protected items) or already removed is expected here.
+                    summary.failedItemCount += 1
+                } else {
+                    summary.removedItemCount += 1
+                }
+            case S_IFREG:
+                if name.withCString({ unlinkat(directoryDescriptor, $0, 0) }) == 0 {
+                    summary.removedItemCount += 1
+                } else {
                     summary.failedItemCount += 1
                 }
             default:
-                // Preserve and never follow symbolic links or special nodes.
-                break
+                // Sockets, devices, FIFOs: skip non-regular unexpected types.
+                summary.failedItemCount += 1
             }
         }
     }
@@ -561,14 +616,6 @@ enum LimitedCleanerService {
             body(name, information)
         }
     }
-}
-
-private struct ScanSummary {
-    var bytes: Int64
-    var itemCount: Int
-    var lockedDirectoryCount: Int = 0
-
-    static let empty = ScanSummary(bytes: 0, itemCount: 0)
 }
 
 private struct RemovalSummary {

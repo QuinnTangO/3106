@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// MobileGestalt capability presets (GestaltX parity). Every key below is a
 /// real CacheExtra key cross-checked against GestaltX (GPL-3.0), MGKeys,
@@ -600,8 +601,27 @@ enum GestaltPresetEngine {
 /// and two interleaved sequences lose the first writer's keys silently.
 /// MobileGestaltService (the safe-subset editor) takes the same lock so all
 /// four pipelines serialize against each other.
+enum GestaltWriteGateError: Error, LocalizedError {
+    case cacheChangedConcurrently
+    case layoutIncompatible
+    case policyBlocked
+
+    var errorDescription: String? {
+        switch self {
+        case .cacheChangedConcurrently: return "gestalt.error.cache_changed"
+        case .layoutIncompatible: return "gestalt.error.cache_layout_mismatch"
+        case .policyBlocked: return "gestalt.presets.boot_blocked"
+        }
+    }
+}
+
 enum GestaltPlistIO {
-    private static let exclusiveLock = NSLock()
+    /// Recursive lock so `writeRoot` itself also acquires the exclusive lock
+    /// (callers already inside `withExclusiveAccess` never deadlock).
+    private static let exclusiveLock = NSRecursiveLock()
+    private static let baseDataThreadKey = "3106.mg.readBaseData"
+    private static let baseSHAThreadKey = "3106.mg.readBaseSHA256"
+    private(set) static var lastWriteSHA256: String?
 
     static func withExclusiveAccess<T>(_ body: () throws -> T) rethrows -> T {
         exclusiveLock.lock()
@@ -613,9 +633,11 @@ enum GestaltPlistIO {
         try readRootWithFormat().root
     }
 
-    /// Read the root AND its on-disk format in one pass, so the write path
-    /// does not re-read the 18MB file just to detect binary vs XML.
+    /// Read the root AND its on-disk format in one pass. Also records this
+    /// thread's optimistic-concurrency anchor (SHA-256 + base bytes) for
+    /// `writeRoot`'s in-lock disk re-check and one-shot safe CacheExtra merge.
     static func readRootWithFormat() throws -> (root: [String: Any], format: PropertyListSerialization.PropertyListFormat) {
+        MobileGestaltService.registerSafetyIntegrations()
         let path = GestaltKeys.gestaltPath
         let directory = (path as NSString).deletingLastPathComponent
         let grant = ContainerStore.grantContainerAccess(directory)
@@ -631,53 +653,212 @@ enum GestaltPlistIO {
         ) as? [String: Any] else {
             throw GestaltPresetError.invalidPlist
         }
+        let dict = Thread.current.threadDictionary
+        dict[baseDataThreadKey] = data
+        dict[baseSHAThreadKey] = BackupCenter.hashData(data)
         return (root, format)
     }
 
     static func writeRoot(
         _ root: [String: Any],
         reason: String,
-        format: PropertyListSerialization.PropertyListFormat? = nil
+        format: PropertyListSerialization.PropertyListFormat? = nil,
+        enforceCacheExtraPolicy: Bool = true
     ) throws {
-        let path = GestaltKeys.gestaltPath
-        let directory = (path as NSString).deletingLastPathComponent
-        let grant = ContainerStore.grantContainerAccess(directory)
-        defer {
-            if grant >= 0 { SandboxAccess.release(grant) }
-        }
-
-        // Preserve the on-disk format (binary vs XML). Callers holding a
-        // root from readRootWithFormat pass it in; otherwise probe once.
-        let detectedFormat = format ?? {
-            if let existing = FileManager.default.contents(atPath: path) {
-                var probed = PropertyListSerialization.PropertyListFormat.binary
-                _ = try? PropertyListSerialization.propertyList(
-                    from: existing, options: [], format: &probed
-                )
-                return probed
+        MobileGestaltService.registerSafetyIntegrations()
+        try withExclusiveAccess {
+            let path = GestaltKeys.gestaltPath
+            let directory = (path as NSString).deletingLastPathComponent
+            let grant = ContainerStore.grantContainerAccess(directory)
+            defer {
+                if grant >= 0 { SandboxAccess.release(grant) }
             }
-            return PropertyListSerialization.PropertyListFormat.binary
-        }()
-        let data: Data
-        do {
-            data = try PropertyListSerialization.data(
-                fromPropertyList: root, format: detectedFormat, options: 0
-            )
-        } catch {
-            throw GestaltPresetError.invalidPlist
-        }
-        guard !data.isEmpty else { throw GestaltPresetError.invalidPlist }
-        // Read-back before writing: a malformed plist never reaches disk.
-        guard (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) != nil else {
-            throw GestaltPresetError.invalidPlist
-        }
 
-        try VerifiedFileWriter.write(
-            data,
-            to: URL(fileURLWithPath: path),
-            feature: .gestalt,
-            reason: reason,
-            atomicReplace: true
+            let threadDict = Thread.current.threadDictionary
+            defer {
+                threadDict.removeObject(forKey: baseDataThreadKey)
+                threadDict.removeObject(forKey: baseSHAThreadKey)
+            }
+
+            guard let diskData = FileManager.default.contents(atPath: path), !diskData.isEmpty else {
+                throw GestaltPresetError.unreadable
+            }
+            var probedFormat = PropertyListSerialization.PropertyListFormat.binary
+            guard let diskRoot = try? PropertyListSerialization.propertyList(
+                from: diskData, options: [], format: &probedFormat
+            ) as? [String: Any] else {
+                throw GestaltPresetError.invalidPlist
+            }
+
+            var afterRoot = root
+            let diskSHA = BackupCenter.hashData(diskData)
+            if let expectedSHA = threadDict[baseSHAThreadKey] as? String,
+               expectedSHA != diskSHA {
+                // Optimistic lock miss: cache changed outside our lock since
+                // readRoot. Merge only our CacheExtra delta onto fresh disk
+                // root once, re-check disk hash again, else fail closed.
+                guard let baseData = threadDict[baseDataThreadKey] as? Data,
+                      let baseRoot = try? PropertyListSerialization.propertyList(from: baseData, options: [], format: nil) as? [String: Any],
+                      let baseExtra = baseRoot["CacheExtra"] as? [String: Any],
+                      let candidateExtra = afterRoot["CacheExtra"] as? [String: Any] else {
+                    throw GestaltWriteGateError.cacheChangedConcurrently
+                }
+                var merged = diskRoot
+                guard var mergedExtra = diskRoot["CacheExtra"] as? [String: Any] else {
+                    throw GestaltPresetError.missingCacheExtra
+                }
+                for (key, value) in candidateExtra {
+                    let changed: Bool
+                    if let baseVal = baseExtra[key] {
+                        changed = !GestaltEditPolicy.exactlyEqual(baseVal, value)
+                    } else { changed = true }
+                    // Never add a brand-new key during concurrent merge.
+                    guard changed, mergedExtra[key] != nil else { continue }
+                    mergedExtra[key] = value
+                }
+                merged["CacheExtra"] = mergedExtra
+                guard let confirmData = FileManager.default.contents(atPath: path),
+                      BackupCenter.hashData(confirmData) == diskSHA else {
+                    throw GestaltWriteGateError.cacheChangedConcurrently
+                }
+                afterRoot = merged
+            }
+
+            guard case .success(let layout) = MGCacheDataCoordinator.shared.libraryLayout() else {
+                throw GestaltWriteGateError.layoutIncompatible
+            }
+            try validateMGWriteCompatibility(
+                beforeRoot: diskRoot,
+                afterRoot: afterRoot,
+                layout: layout,
+                enforceCacheExtraPolicy: enforceCacheExtraPolicy
+            )
+
+            let detectedFormat = format ?? probedFormat
+            let data: Data
+            do {
+                data = try PropertyListSerialization.data(
+                    fromPropertyList: afterRoot, format: detectedFormat, options: 0
+                )
+            } catch {
+                throw GestaltPresetError.invalidPlist
+            }
+            guard !data.isEmpty else { throw GestaltPresetError.invalidPlist }
+            guard (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) != nil else {
+                throw GestaltPresetError.invalidPlist
+            }
+
+            // Unified safe NON-pretruncating in-place write (preserves inode,
+            // mode, owner, xattrs and rolls back from memory on error).
+            try VerifiedFileWriter.write(
+                data,
+                to: URL(fileURLWithPath: path),
+                feature: .gestalt,
+                reason: reason,
+                atomicReplace: false
+            )
+            let writtenData = try Data(contentsOf: URL(fileURLWithPath: path))
+            guard writtenData == data else { throw BackupError.readBackMismatch(path) }
+            lastWriteSHA256 = BackupCenter.hashData(writtenData)
+        }
+    }
+
+    /// Shared MG layout/plist gate: running-library CacheUUID, exact CacheData
+    /// length, CacheVersion stability, slot validation, CacheData transition
+    /// audit and final CacheExtra identity/capability policy audit. Also used
+    /// by FullBackupService's MG restore branch.
+    static func validateMGWriteCompatibility(
+        beforeRoot: [String: Any],
+        afterRoot: [String: Any],
+        layout: MGCacheDataLayout,
+        enforceCacheExtraPolicy: Bool = true
+    ) throws {
+        guard let beforeUUID = beforeRoot["CacheUUID"] as? String,
+              let afterUUID = afterRoot["CacheUUID"] as? String,
+              beforeUUID.caseInsensitiveCompare(layout.uuid) == .orderedSame,
+              afterUUID.caseInsensitiveCompare(layout.uuid) == .orderedSame,
+              let beforeCache = beforeRoot["CacheData"] as? Data,
+              let afterCache = afterRoot["CacheData"] as? Data,
+              beforeCache.count == layout.byteCount,
+              afterCache.count == layout.byteCount,
+              BackupCenter.propertyListValuesEqual(beforeRoot["CacheVersion"], afterRoot["CacheVersion"]),
+              case .success = layout.validatePlist(afterRoot as NSDictionary),
+              case .success = MGCacheDataCoordinator.shared.validateTransition(
+                  from: beforeRoot as NSDictionary, to: afterRoot as NSDictionary, using: layout
+              ) else {
+            throw GestaltWriteGateError.layoutIncompatible
+        }
+        guard enforceCacheExtraPolicy else { return }
+
+        // Final CacheExtra defense-in-depth audit for callers other than the
+        // field/preset engines: identity may never be spoofed (only restored
+        // to physical values), boot capabilities only via verified policy.
+        guard let beforeExtra = beforeRoot["CacheExtra"] as? [String: Any],
+              let afterExtra = afterRoot["CacheExtra"] as? [String: Any] else {
+            throw GestaltPresetError.missingCacheExtra
+        }
+        let machine = gestaltDeviceMachine()
+        let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        let physicalBoard = GestaltPhysicalIdentityPolicy.physicalBoard(
+            for: machine, sysctlModel: sysctlValue("hw.model")
         )
+        let physicalCPU = GestaltPhysicalIdentityPolicy.physicalCPU(for: machine)
+        let identityPhysicalValues: [String: String?] = [
+            GestaltBootSafetyPolicy.IdentityKey.productType: machine.isEmpty ? nil : machine,
+            GestaltBootSafetyPolicy.IdentityKey.boardConfig: physicalBoard,
+            GestaltBootSafetyPolicy.IdentityKey.cpuType: physicalCPU,
+        ]
+
+        for key in Set(beforeExtra.keys).union(afterExtra.keys) {
+            let oldValue = beforeExtra[key]
+            let newValue = afterExtra[key]
+            let equal = (oldValue == nil && newValue == nil)
+                || (oldValue != nil && newValue != nil && GestaltEditPolicy.exactlyEqual(oldValue!, newValue!))
+            if !equal && GestaltBootSafetyPolicy.classify(key) == .identity
+                && key != GestaltBootSafetyPolicy.IdentityKey.artwork {
+                guard let allowedPhysical = identityPhysicalValues[key] ?? nil,
+                      let newString = newValue as? String, newString == allowedPhysical else {
+                    throw GestaltWriteGateError.policyBlocked
+                }
+            }
+            if !equal, newValue != nil, GestaltBootSafetyPolicy.classify(key) == .bootCapability {
+                guard let n = newValue as? NSNumber,
+                      n.doubleValue == 0 || n.doubleValue == 1
+                        || key == GestaltBootSafetyPolicy.CapabilityKey.aodFlipbookCount
+                        || CFGetTypeID(n) == CFBooleanGetTypeID() else {
+                    throw GestaltWriteGateError.policyBlocked
+                }
+                let currentBool = (oldValue as? NSNumber)?.boolValue
+                let decision = GestaltBootSafetyPolicy.decide(
+                    key: key, machine: machine, osMajor: osMajor,
+                    currentValue: currentBool, requested: n.boolValue
+                )
+                guard case .allow = decision else { throw GestaltWriteGateError.policyBlocked }
+            }
+        }
+    }
+
+    /// Validates an imported plist against the running library (not merely
+    /// against current disk): UUID, CacheData length and CacheVersion.
+    static func validateImportedRootCompatibility(
+        _ imported: [String: Any],
+        againstCurrent current: [String: Any]
+    ) throws {
+        guard case .success(let layout) = MGCacheDataCoordinator.shared.libraryLayout(),
+              let uuid = imported["CacheUUID"] as? String,
+              uuid.caseInsensitiveCompare(layout.uuid) == .orderedSame,
+              let data = imported["CacheData"] as? Data,
+              data.count == layout.byteCount,
+              BackupCenter.propertyListValuesEqual(imported["CacheVersion"], current["CacheVersion"]) else {
+            throw GestaltWriteGateError.layoutIncompatible
+        }
+    }
+
+    private static func sysctlValue(_ name: String) -> String? {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &buffer, &size, nil, 0) == 0 else { return nil }
+        return String(cString: buffer)
     }
 }

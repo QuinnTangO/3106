@@ -227,7 +227,7 @@ struct SettingsView: View {
                     // the row above would read as "all of 27.3 is supported".
                     LabeledContent(
                         "iOS 27.3",
-                        value: "\(ExploitSupportPolicy.verifiedIOS27BuildGatedRange) · \(ExploitSupportPolicy.verifiedIOS27Builds.joined(separator: ", "))"
+                        value: ExploitSupportPolicy.ios27BuildGatedDisplayValue
                     )
                     if let reason = appState.unsupportedMessage {
                         // The reason was computed at launch but never rendered

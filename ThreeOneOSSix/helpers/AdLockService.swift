@@ -657,32 +657,47 @@ enum AdLockService {
         path: String,
         fallback: AdLockItem
     ) -> AdLockMutationResult {
-        guard chmod(path, 0o755) == 0 else {
+        let dirFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            return failure(fallback, error: "打开目录失败：\(lastError())")
+        }
+        defer { close(dirFD) }
+        var st = stat()
+        guard fstat(dirFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            return failure(fallback, error: "目录身份核验失败")
+        }
+        let originalMode = mode_t(st.st_mode & 0o7777)
+
+        // Only record the original mode on a fresh lock — re-locking an already
+        // locked directory must never overwrite the receipt with 0o555.
+        let alreadyLocked = hasModeReceipt(fd: dirFD)
+        if !alreadyLocked {
+            guard saveModeReceipt(fd: dirFD, mode: originalMode) else {
+                return failure(fallback, error: "记录原始权限回执失败：\(lastError())")
+            }
+        }
+        guard fchmod(dirFD, mode_t(0o755)) == 0 else {
             return failure(fallback, error: "准备写权限失败：\(lastError())")
         }
-        purgeDirectoryContents(atPath: path)
+        purgeDirectoryContents(dirFD: dirFD, depth: 0)
 
-        let sentinelPath = (path as NSString).appendingPathComponent(AdLockCatalog.sentinelFileName)
-        let descriptor = Darwin.open(
-            sentinelPath,
-            O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW,
-            mode_t(0o644)
-        )
+        let sentinelName = AdLockCatalog.sentinelFileName
+        let descriptor = nameWithCString(sentinelName) {
+            Darwin.openat(dirFD, $0, O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode_t(0o644))
+        }
         guard descriptor >= 0 else {
             return failure(fallback, error: "创建占位文件失败：\(lastError())")
         }
+        fchmod(descriptor, mode_t(0o444))
         Darwin.close(descriptor)
-        guard chmod(sentinelPath, 0o444) == 0 else {
-            return failure(fallback, error: "设置占位文件只读失败：\(lastError())")
-        }
 
-        guard chmod(path, 0o555) == 0 else {
+        guard fchmod(dirFD, mode_t(0o555)) == 0 else {
             return failure(fallback, error: "锁定目录 0555 失败：\(lastError())")
         }
         guard let mode = verifiedMode(atPath: path) else {
             return failure(fallback, error: "lstat 回读目录权限失败")
         }
-        let sentinelPresent = fileExists(sentinelPath)
+        let sentinelPresent = sentinelPresent(dirFD: dirFD)
         return AdLockMutationResult(
             path: path,
             ok: (mode & 0o777) == 0o555 && sentinelPresent,
@@ -696,23 +711,47 @@ enum AdLockService {
         path: String,
         fallback: AdLockItem
     ) -> AdLockMutationResult {
-        guard chmod(path, 0o755) == 0 else {
-            return failure(fallback, error: "恢复目录 0755 失败：\(lastError())")
+        let dirFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            return failure(fallback, error: "打开目录失败：\(lastError())")
         }
-        let sentinelPath = (path as NSString).appendingPathComponent(AdLockCatalog.sentinelFileName)
-        if unlink(sentinelPath) != 0 && errno != ENOENT {
+        defer { close(dirFD) }
+        var st = stat()
+        guard fstat(dirFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            return failure(fallback, error: "目录身份核验失败")
+        }
+        let stored = loadStoredMode(fd: dirFD) ?? UInt32(0o755)
+        let targetMode = AdLockReceiptPolicy.sanitizedPOSIXMode(storedMode: stored)
+
+        // Temporarily grant owner write so unlinkat of the 0444 sentinel succeeds,
+        // then restore the exact original st_mode bits at the end.
+        let workMode = mode_t(targetMode | 0o200)
+        guard fchmod(dirFD, workMode) == 0 else {
+            return failure(fallback, error: "恢复目录写权限失败：\(lastError())")
+        }
+        let unlinkStatus = AdLockCatalog.sentinelFileName.withCString {
+            unlinkat(dirFD, $0, 0)
+        }
+        if unlinkStatus != 0 && errno != ENOENT {
             return failure(fallback, error: "删除占位文件失败：\(lastError())")
         }
+        _ = removeModeReceipt(fd: dirFD)
+        guard fchmod(dirFD, targetMode) == 0 else {
+            return failure(fallback, error: "恢复目录原权限失败：\(lastError())")
+        }
+        Darwin.fsync(dirFD)
         guard let mode = verifiedMode(atPath: path) else {
             return failure(fallback, error: "lstat 回读目录权限失败")
         }
-        let sentinelPresent = fileExists(sentinelPath)
+        let sentinelPresent = sentinelPresent(dirFD: dirFD)
+        let expected = Int(targetMode & 0o777)
+        let ok = mode == expected && !sentinelPresent
         return AdLockMutationResult(
             path: path,
-            ok: (mode & 0o777) == 0o755 && !sentinelPresent,
+            ok: ok,
             mode: mode,
             hasSentinel: sentinelPresent,
-            error: (mode & 0o777) == 0o755 && !sentinelPresent ? nil : "恢复后回读不一致"
+            error: ok ? nil : "恢复后回读不一致"
         )
     }
 
@@ -724,9 +763,23 @@ enum AdLockService {
         guard let payload = AdLockPolicy.emptyPayload(forConfigFileName: fileName) else {
             return failure(fallback, error: "不支持的广告配置文件类型")
         }
-        let descriptor = Darwin.open(path, O_WRONLY | O_TRUNC | O_NOFOLLOW)
+        let descriptor = Darwin.open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else {
             return failure(fallback, error: "打开配置文件失败：\(lastError())")
+        }
+        defer { Darwin.close(descriptor) }
+        var st = stat()
+        guard fstat(descriptor, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return failure(fallback, error: "目标文件身份核验失败")
+        }
+        let originalMode = mode_t(st.st_mode & 0o7777)
+        if !hasModeReceipt(fd: descriptor) {
+            guard saveModeReceipt(fd: descriptor, mode: originalMode) else {
+                return failure(fallback, error: "记录原始权限回执失败：\(lastError())")
+            }
+        }
+        guard ftruncate(descriptor, 0) == 0 else {
+            return failure(fallback, error: "清空原配置失败：\(lastError())")
         }
         var writeFailed = false
         payload.withUnsafeBytes { buffer in
@@ -741,11 +794,10 @@ enum AdLockService {
                 offset += written
             }
         }
-        Darwin.close(descriptor)
         if writeFailed {
             return failure(fallback, error: "写入空载荷失败：\(lastError())")
         }
-        guard chmod(path, 0o444) == 0 else {
+        guard fchmod(descriptor, mode_t(0o444)) == 0, Darwin.fsync(descriptor) == 0 else {
             return failure(fallback, error: "设置文件 0444 失败：\(lastError())")
         }
         guard let mode = verifiedMode(atPath: path) else {
@@ -764,18 +816,36 @@ enum AdLockService {
         path: String,
         fallback: AdLockItem
     ) -> AdLockMutationResult {
-        guard chmod(path, 0o644) == 0 else {
-            return failure(fallback, error: "恢复文件 0644 失败：\(lastError())")
+        // O_RDONLY: a locked 0444 file refuses O_RDWR at open time, but fchmod
+        // on an already-open fd works for the owner without touching symlinks.
+        let descriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            return failure(fallback, error: "打开文件失败：\(lastError())")
+        }
+        defer { Darwin.close(descriptor) }
+        var st = stat()
+        guard fstat(descriptor, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return failure(fallback, error: "目标文件身份核验失败")
+        }
+        let stored = loadStoredMode(fd: descriptor) ?? UInt32(0o644)
+        let targetMode = AdLockReceiptPolicy.sanitizedPOSIXMode(storedMode: stored)
+        guard fchmod(descriptor, mode_t(targetMode | 0o200)) == 0 else {
+            return failure(fallback, error: "恢复文件原权限失败：\(lastError())")
+        }
+        _ = removeModeReceipt(fd: descriptor)
+        guard fchmod(descriptor, targetMode) == 0, Darwin.fsync(descriptor) == 0 else {
+            return failure(fallback, error: "最终权限核验失败：\(lastError())")
         }
         guard let mode = verifiedMode(atPath: path) else {
             return failure(fallback, error: "lstat 回读文件权限失败")
         }
+        let expected = Int(targetMode & 0o777)
         return AdLockMutationResult(
             path: path,
-            ok: (mode & 0o777) == 0o644,
+            ok: mode == expected,
             mode: mode,
             hasSentinel: false,
-            error: (mode & 0o777) == 0o644 ? nil : "文件恢复后回读不一致"
+            error: mode == expected ? nil : "文件恢复后回读不一致"
         )
     }
 
@@ -806,41 +876,97 @@ enum AdLockService {
         String(cString: strerror(errno))
     }
 
-    private static func purgeDirectoryContents(atPath directory: String) {
-        guard let dir = opendir(directory) else { return }
-        var names: [String] = []
-        while let entryPointer = readdir(dir) {
-            let entry = entryPointer.pointee
-            let nameLength = Int(entry.d_namlen)
-            guard nameLength > 0,
-                  let nameOffset = MemoryLayout<dirent>.offset(of: \dirent.d_name) else {
-                continue
-            }
-            let namePointer = UnsafeRawPointer(entryPointer)
-                .advanced(by: nameOffset)
-                .assumingMemoryBound(to: CChar.self)
-            if namePointer[0] == 0x2E {
-                if nameLength == 1 { continue }
-                if nameLength == 2 && namePointer[1] == 0x2E { continue }
-            }
-            names.append(String(cString: namePointer))
+    // MARK: - Receipt & dirfd helpers (O_NOFOLLOW, never chmod/unlink by path string)
+
+    private static func nameWithCString<T>(_ name: String, _ body: (UnsafePointer<CChar>) -> T) -> T {
+        name.withCString(body)
+    }
+
+    private static func hasModeReceipt(fd: Int32) -> Bool {
+        loadStoredMode(fd: fd) != nil
+    }
+
+    private static func saveModeReceipt(fd: Int32, mode: mode_t) -> Bool {
+        var value = UInt32(mode & 0o7777)
+        let rc = withUnsafeBytes(of: &value) { raw in
+            fsetxattr(fd, AdLockReceiptPolicy.modeXattrName, raw.baseAddress, raw.count, 0, 0)
         }
-        closedir(dir)
+        return rc == 0
+    }
+
+    private static func loadStoredMode(fd: Int32) -> UInt32? {
+        var value: UInt32 = 0
+        let count = withUnsafeMutableBytes(of: &value) { raw in
+            fgetxattr(fd, AdLockReceiptPolicy.modeXattrName, raw.baseAddress, raw.count, 0, 0)
+        }
+        guard count == MemoryLayout<UInt32>.size else { return nil }
+        return value
+    }
+
+    private static func removeModeReceipt(fd: Int32) -> Bool {
+        fremovexattr(fd, AdLockReceiptPolicy.modeXattrName, 0) == 0 || errno == ENOATTR
+    }
+
+    private static func sentinelPresent(dirFD: Int32) -> Bool {
+        var st = stat()
+        let rc = AdLockCatalog.sentinelFileName.withCString {
+            fstatat(dirFD, $0, &st, AT_SYMLINK_NOFOLLOW)
+        }
+        return rc == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    private static func purgeDirectoryContents(dirFD: Int32, depth: Int) {
+        guard depth < 64 else { return }
+        let iterationFD = dup(dirFD)
+        guard iterationFD >= 0, let dir = fdopendir(iterationFD) else {
+            if iterationFD >= 0 { close(iterationFD) }
+            return
+        }
+        defer { closedir(dir) }
+
+        var names: [String] = []
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            guard name != ".", name != ".." else { continue }
+            names.append(name)
+        }
 
         for name in names {
-            let child = (directory as NSString).appendingPathComponent(name)
-            var status = stat()
-            guard lstat(child, &status) == 0 else { continue }
-            let format = status.st_mode & S_IFMT
+            // Never purge protected sub-structures or the sentinel itself here.
+            if AdLockCatalog.neverTouchOrDescend.contains(name.lowercased()) { continue }
+            if name == AdLockCatalog.sentinelFileName { continue }
+
+            var information = stat()
+            guard name.withCString({ fstatat(dirFD, $0, &information, AT_SYMLINK_NOFOLLOW) }) == 0 else {
+                continue
+            }
+            let format = information.st_mode & S_IFMT
             if format == S_IFDIR {
-                _ = chmod(child, 0o755)
-                purgeDirectoryContents(atPath: child)
-                _ = rmdir(child)
-            } else {
-                if name == AdLockCatalog.sentinelFileName {
-                    _ = chmod(child, 0o644)
+                let childFD = name.withCString {
+                    openat(dirFD, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                 }
-                _ = unlink(child)
+                guard childFD >= 0 else { continue }
+                var opened = stat()
+                guard fstat(childFD, &opened) == 0,
+                      opened.st_dev == information.st_dev,
+                      opened.st_ino == information.st_ino else {
+                    close(childFD)
+                    continue
+                }
+                // Temporarily ensure owner write+search so contents can be unlinked,
+                // using fchmod on the verified fd (never chmod(path)).
+                fchmod(childFD, mode_t(0o755))
+                purgeDirectoryContents(dirFD: childFD, depth: depth + 1)
+                close(childFD)
+                _ = name.withCString { unlinkat(dirFD, $0, AT_REMOVEDIR) }
+            } else if format == S_IFREG || format == S_IFLNK {
+                // Regular cache files and symlinks: unlinkat by name relative to
+                // verified parent fd — never follow a swapped-in symlink.
+                _ = name.withCString { unlinkat(dirFD, $0, 0) }
             }
         }
     }

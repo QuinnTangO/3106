@@ -18,11 +18,11 @@
 
 | Item | Value |
 | --- | --- |
-| Version | **3.2.12** (stable, build 40) |
+| Version | **3.2.13** (test candidate, build 41, not yet published; latest public stable release remains **v3.2.12** / build 40) |
 | Current release | **v3.2.12** (build 40, 2026-11-27: splash ad cache page rebuilt to match the reference layout (overview card, per-app sections, inline locate/preview/ignore/lock actions, batch menu, boundary card); 26 apps / 65 paths + shallow SDK scan, `0555` + `.erosion_adlock` anti-recreate lock, whitelist, custom paths, batch restore; file picking uses the UIKit picker for self-signed builds; cleaner skips locked directories; iPhone 15+/modern iPad battery-preset guard; Wi-Fi username compatibility; Settings project address shows GitHub while updates/downloads stay on Gitee. SHA256 per `dist/SHA256SUMS.txt`) |
 | Previous release | **v3.2.11** (build 38, 2026-11-25: update check moved to Gitee; read-only IOSurface UAF probe; SHA256 per `dist/SHA256SUMS.txt`) |
-| Supported systems | iOS 17.0–18.7.1 · 26.0–26.6.1 · 26.7–26.7.2 · 27.0–27.2 · 27.3 beta 1 (build-gated, `24C5037i`) |
-| Access backend | kernel / `bad_query` / `worse_query` (selected automatically by OS version) |
+| Supported systems | iOS 17.0–18.7.1 (kernel chain restricted to exact build + SoC allowlist) · 26.0–26.6.1 (plus 26.6.2 only `23G90`) · 26.7–26.7.3 · 27.0–27.2 · 27.3 beta 1 (`24C5037i`) · 27.3.0 `24C` train builds (`24C69` verified; other valid `24C` builds gated by a live grant/read-write probe) |
+| Access backend | kernel / `bad_query` / `worse_query` / `hotd0g` (selected automatically by OS version) |
 | UI languages | Simplified Chinese · English · Vietnamese · Korean |
 | Signing | iOS 26.7+ / 27.x requires an App Group entitlement |
 | Bundle ID | `com.qingtang.3106` |
@@ -35,10 +35,10 @@
 | MobileGestalt cards page | Erosion-style staged toggles with one Apply button, Apple Intelligence 4-element checkup (config vs. on-device), factory restore, 31 presets (display/device/iPad/intelligence/advanced), lock states and factory-baseline protection |
 | CacheExtra field editor | 8 types (incl. Array/Dictionary XML fragments), search/add/edit/remove, plist import/export, type-faithful |
 | Splash ad blocker | Per-app curated paths + shallow SDK scan; clears and locks ad folders with `0555` + `.erosion_adlock` `0444`, writes minimal valid empty config files and locks them `0444`; whitelist, custom paths, locate highlight, lock-all/unlock-all |
-| Region & Siri AI | Region triplet + regulatory model (verified machine table), native Siri AI / experimental mode, anti-bounce protection |
+| Region & Siri AI | Region triplet + regulatory model (verified table), native Siri AI, physical hardware identity rescue (legacy full-device spoof experiment retired) |
 | Arbitrary file replace | Pick app → browse container directories → pick file → optional backup → replace; persistent log, one-tap restore, saved presets; protected-path rails |
 | Notification sounds | Per-app sound-path table (manual entry), custom audio replacement (aiff/aif/caf/m4a/wav ≤20MB); automatic backup + one-tap restore from the replace log; `.data` picker fallback so side-loaded builds can still select audio |
-| Supervised Mode | ConfigurationProfiles `IsSupervised` toggle (MDM warning + risk confirmation) |
+| Supervised Mode | Audit and fake-supervision cleanup only (retail `IsSupervised=true` permanently disabled to prevent Setup Assistant 403 loops) |
 | App save backups | Documents + Library/Preferences as `.3106save`; restore re-matches the container by bundle ID after reinstall |
 | Backup tab (top level) | Auto-backup explainer, snapshot overview, full backup `.3106fullbackup` (manifest + one-tap restore), save-archive preview, activity timeline |
 | Cleaner | Defense in depth (16-path blacklist + dev/ino identity re-check + three-stage gate), budgeted measurement + incremental cache, per-app progress, cumulative stats |
@@ -96,12 +96,12 @@
 ### Region & Siri AI
 
 - Region triplet (LL/A) + regulatory model auto-matched from the verified machine table; only existing keys are written (anti-bounce).
-- Native Siri AI (no hardware spoofing) / experimental mode (spoof + `SiriMode=2`, iOS 27+, unknown machines refused).
+- Native Siri AI (no hardware spoofing); physical hardware identity rescue restores only physical identity keys while keeping current settings and cache layout. Legacy full-device spoofing experiment is disabled.
 - Factory-baseline protection: Audio Intelligence ships false; forcing it breaks photos' high-quality Clean Up (Erosion-CN v0.8.5, device-verified).
 
 ### System-level and cleaner
 
-- Supervised Mode toggle; app save backups; system container shortcuts.
+- Supervised Mode status audit and fake-supervision cleanup (retail enablement is permanently disabled); app save backups; system container shortcuts.
 - Cleaner defense in depth: 16-path blacklist, (dev,ino) identity re-check, three-stage confirmation gate; budgeted measurement + incremental cache; per-app progress; cumulative stats.
 - Enumeration speedups: parallel MCM activation, concurrent lsd probes, dynamic pathleak ceiling, scan diagnostics (watchdog).
 - Sources: AltGallery as the sole default source (AltStore-format adapter); downloaded IPAs hand off to the share sheet.
@@ -113,7 +113,7 @@ The IPA is unsigned and must be signed with your own tool (LCSign / Sideloadly /
 
 **iOS 26.7+ / 27.x must keep the App Group entitlement** (Sideloadly drops it; use Impactor or Xcode).
 
-Current build: `3106-3.2.12-unsigned.ipa` / build 40. On iOS 17/18, tap the Unlock banner at the top of the main screen once per launch; overwrite installs no longer replay onboarding.
+Latest public release: `3106-3.2.12-unsigned.ipa` / build 40 (SHA256 in `dist/SHA256SUMS.txt`). Local test candidate: `3106-3.2.13-unsigned.ipa` / build 41 (not yet published, SHA256 `be1215d0595db1935b4636f7c141568af7ed853347a934fedc3518628559d671`). On iOS 17/18, tap the Unlock banner at the top of the main screen once per launch; overwrite installs no longer replay onboarding.
 
 ## Download & update check
 

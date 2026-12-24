@@ -1,38 +1,36 @@
 import Foundation
+import Darwin
 import CryptoKit
 
-/// Startup discovery and resume validation for interrupted migrations.
-///
-/// Device-side resolution (ContainerStore) is injected by the caller; the
-/// validation chain itself is pure FileManager logic so the macOS harness
-/// can exercise it against synthetic containers.
+/// Startup discovery, container-drift policy and resume validation.
 enum MigrationResumeService {
 
     enum ValidationDepth {
-        case fast    // exists + size
+        case fast    // exists + non-symlink regular file + size (and recorded hash)
         case deep    // source/target SHA-256 equality
     }
 
     struct ValidationReport {
         var verdict: ResumeVerdict
-        /// Files whose committed content failed the selected depth check.
         var mismatches: [String]
-        /// Number of completed files verified (skipped files are not re-checked).
         var verifiedFiles: Int
+    }
+
+    enum PendingExchangeDisposition {
+        case notPending
+        case completedSwap(String)
+        case notSwapped
+        case ambiguous
     }
 
     // MARK: - Discovery
 
-    /// Receipts worth surfacing: interrupted, or running-but-stale (a .running
-    /// receipt in storage means the process died mid-run — live runs only
-    /// persist .running at start and .interrupted/completed at the end).
     static func scanInterrupted(now: Date = Date()) -> [MigrationReceipt] {
         MigrationCheckpointStore.loadAll().filter { receipt in
             switch receipt.state {
             case .interrupted:
-                return true
+                return receipt.resumable
             case .running:
-                // Consider stale after 5 minutes without an update.
                 return now.timeIntervalSince(receipt.updatedAt) > 300
             default:
                 return false
@@ -40,20 +38,105 @@ enum MigrationResumeService {
         }
     }
 
+    // MARK: - Unstarted vs partial write policy
+
+    /// True once any byte or exchange has been applied (or a cursor/commit
+    /// exists). Only genuinely unstarted tasks may switch to a new UUID path.
+    static func hasPartialWrites(_ receipt: MigrationReceipt) -> Bool {
+        if receipt.pendingExchange { return true }
+        if (receipt.appliedBytes ?? receipt.completedBytes) > 0 { return true }
+        if receipt.lastCompletedPath != nil { return true }
+        return !receipt.exchangedMappings.isEmpty
+    }
+
+    /// Computes the plan to use for resume:
+    /// - unstarted: retargets to freshly resolved canonical container paths.
+    /// - partially written: NEVER switches paths. Verifies recorded roots
+    ///   exist, are non-symlink directories and match recorded (dev, ino);
+    ///   throws EngineError.containerChanged otherwise.
+    static func planForResume(storedPlan: MigrationPlan,
+                              receipt: MigrationReceipt,
+                              liveSourcePath: String,
+                              liveTargetPath: String,
+                              fileManager: FileManager = .default) throws -> MigrationPlan {
+        if !hasPartialWrites(receipt) {
+            var updated = storedPlan
+            updated.sourceContainerPath = MigrationPathMath.canonicalContainerPath(liveSourcePath)
+            updated.targetContainerPath = MigrationPathMath.canonicalContainerPath(liveTargetPath)
+            return updated
+        }
+
+        if !rootMatchesRecorded(path: storedPlan.sourceContainerPath,
+                                expectedInode: receipt.plan.sourceRootInode,
+                                expectedDevice: receipt.plan.sourceRootDevice) {
+            throw EngineError.containerChanged("source")
+        }
+        if !rootMatchesRecorded(path: storedPlan.targetContainerPath,
+                                expectedInode: receipt.plan.targetRootInode,
+                                expectedDevice: receipt.plan.targetRootDevice) {
+            throw EngineError.containerChanged("target")
+        }
+        return storedPlan
+    }
+
+    private static func rootMatchesRecorded(path: String,
+                                            expectedInode: UInt64?,
+                                            expectedDevice: UInt64?) -> Bool {
+        let canonical = MigrationPathMath.canonicalContainerPath(path)
+        var st = stat()
+        guard lstat(canonical, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+        if let expectedInode, UInt64(st.st_ino) != expectedInode { return false }
+        if let expectedDevice, UInt64(st.st_dev) != expectedDevice { return false }
+        return true
+    }
+
+    /// Resolves a recorded pending exchange against on-disk root inodes.
+    static func pendingExchangeDisposition(receipt: MigrationReceipt,
+                                           plan: MigrationPlan?,
+                                           sourceRoot: String,
+                                           targetRoot: String) -> PendingExchangeDisposition {
+        guard receipt.pendingExchange else { return .notPending }
+        guard let detail = receipt.pendingExchangeDetail else { return .ambiguous }
+        var srcStat = stat(), dstStat = stat()
+        let src = MigrationPathMath.canonicalContainerPath(detail.sourcePath)
+        let dst = MigrationPathMath.canonicalContainerPath(detail.targetPath)
+        guard lstat(src, &srcStat) == 0, lstat(dst, &dstStat) == 0,
+              (srcStat.st_mode & S_IFMT) != S_IFLNK,
+              (dstStat.st_mode & S_IFMT) != S_IFLNK,
+              UInt64(srcStat.st_dev) == detail.device,
+              UInt64(dstStat.st_dev) == detail.device else { return .ambiguous }
+        let srcIno = UInt64(srcStat.st_ino), dstIno = UInt64(dstStat.st_ino)
+        if dstIno == detail.sourceInode && srcIno == detail.targetInode {
+            return .completedSwap(MigrationPathMath.normalizeRelativePath(detail.targetRelativePath)
+                                  ?? detail.targetRelativePath)
+        }
+        if srcIno == detail.sourceInode && dstIno == detail.targetInode {
+            return .notSwapped
+        }
+        _ = plan; _ = sourceRoot; _ = targetRoot
+        return .ambiguous
+    }
+
     // MARK: - Validation
 
-    /// Full chain: completion check, container-path drift, then content
-    /// verification of committed files. `resolvedSource`/`resolvedTarget` are
-    /// the live container paths (nil = app/container missing on that side).
     static func validate(_ receipt: MigrationReceipt,
                          resolvedSource: String?, resolvedTarget: String?,
                          depth: ValidationDepth,
-                         fileManager: FileManager = .default) -> ValidationReport {
+                         fileManager: FileManager = .default,
+                         allowPathRefresh: Bool = false) -> ValidationReport {
         if receipt.state == .completed {
             return ValidationReport(verdict: .alreadyCompleted, mismatches: [], verifiedFiles: 0)
         }
+        let storedPlan = MigrationCheckpointStore.loadPlan(planID: receipt.id)
         if receipt.pendingExchange {
-            return ValidationReport(verdict: .exchangeNeedsManualCheck, mismatches: [], verifiedFiles: 0)
+            let disposition = pendingExchangeDisposition(
+                receipt: receipt, plan: storedPlan,
+                sourceRoot: resolvedSource ?? receipt.plan.sourceContainerPath,
+                targetRoot: resolvedTarget ?? receipt.plan.targetContainerPath
+            )
+            if case .ambiguous = disposition {
+                return ValidationReport(verdict: .exchangeNeedsManualCheck, mismatches: [], verifiedFiles: 0)
+            }
         }
         guard let sourcePath = resolvedSource else {
             return ValidationReport(verdict: .appMissing(side: receipt.plan.sourceBundleID), mismatches: [], verifiedFiles: 0)
@@ -61,47 +144,65 @@ enum MigrationResumeService {
         guard let targetPath = resolvedTarget else {
             return ValidationReport(verdict: .appMissing(side: receipt.plan.targetBundleID), mismatches: [], verifiedFiles: 0)
         }
-        // Container UUIDs are stable per install; a drift means the app was
-        // reinstalled between runs — the recorded plan no longer matches.
-        if sourcePath != receipt.plan.sourceContainerPath ||
-            targetPath != receipt.plan.targetContainerPath {
-            return ValidationReport(verdict: .containerMoved(resolvedSource: sourcePath,
-                                                             resolvedTarget: targetPath),
-                                    mismatches: [], verifiedFiles: 0)
+
+        let canonicalSource = MigrationPathMath.canonicalContainerPath(sourcePath)
+        let canonicalTarget = MigrationPathMath.canonicalContainerPath(targetPath)
+        let recordedSource = MigrationPathMath.canonicalContainerPath(receipt.plan.sourceContainerPath)
+        let recordedTarget = MigrationPathMath.canonicalContainerPath(receipt.plan.targetContainerPath)
+        if canonicalSource != recordedSource || canonicalTarget != recordedTarget {
+            if hasPartialWrites(receipt) {
+                if !rootMatchesRecorded(path: receipt.plan.targetContainerPath,
+                                        expectedInode: receipt.plan.targetRootInode,
+                                        expectedDevice: receipt.plan.targetRootDevice) {
+                    return ValidationReport(verdict: .containerChangedNeedsRollback(side: "target"),
+                                            mismatches: [], verifiedFiles: 0)
+                }
+                if !rootMatchesRecorded(path: receipt.plan.sourceContainerPath,
+                                        expectedInode: receipt.plan.sourceRootInode,
+                                        expectedDevice: receipt.plan.sourceRootDevice) {
+                    return ValidationReport(verdict: .containerChangedNeedsRollback(side: "source"),
+                                            mismatches: [], verifiedFiles: 0)
+                }
+            }
+            if !allowPathRefresh {
+                return ValidationReport(
+                    verdict: .containerMoved(resolvedSource: canonicalSource, resolvedTarget: canonicalTarget),
+                    mismatches: [], verifiedFiles: 0
+                )
+            }
         }
 
-        guard let plan = MigrationCheckpointStore.loadPlan(planID: receipt.id) else {
+        guard let plan = storedPlan ?? loadPlanIfNeeded(receipt: receipt,
+                                                       sourcePath: canonicalSource,
+                                                       targetPath: canonicalTarget) else {
             return ValidationReport(verdict: .appMissing(side: receipt.plan.sourceBundleID),
                                     mismatches: [], verifiedFiles: 0)
         }
-        // A cursor that no longer exists in the plan's scan order means the
-        // plan file and receipt disagree — refuse to resume on that basis.
         if let cursor = receipt.lastCompletedPath,
-           !plan.files.contains(where: { $0.relativePath == cursor }) {
+           !plan.files.contains(where: {
+               (MigrationPathMath.normalizeRelativePath($0.relativePath, allowEmpty: true)
+                   ?? $0.relativePath) == (MigrationPathMath.normalizeRelativePath(cursor, allowEmpty: true)
+                       ?? cursor)
+           }) {
             return ValidationReport(verdict: .targetChanged(path: cursor),
                                     mismatches: [], verifiedFiles: 0)
         }
 
-        // Verify committed files on the TARGET against the source content.
         let committed = committedFiles(receipt: receipt, plan: plan)
         var mismatches: [String] = []
         var verified = 0
         for record in committed where !record.isDirectory {
-            let sourceFullPath = MigrationTreeScanner.joinRoot(sourcePath, record.relativePath)
-            let targetFullPath = targetFullPath(record: record, plan: plan, targetPath: targetPath)
-            guard fileManager.fileExists(atPath: targetFullPath) else {
+            let sourceFullPath = MigrationTreeScanner.joinRoot(canonicalSource, record.relativePath)
+            let targetFullPath = targetFullPath(record: record, plan: plan, targetPath: canonicalTarget)
+            guard let sourceSize = regularFileSize(sourceFullPath),
+                  let targetSize = regularFileSize(targetFullPath),
+                  sourceSize == record.byteCount, targetSize == record.byteCount else {
                 mismatches.append(record.relativePath)
                 continue
             }
-            let sourceSize = fileSize(sourceFullPath, fileManager: fileManager)
-            let targetSize = fileSize(targetFullPath, fileManager: fileManager)
-            if sourceSize != record.byteCount || targetSize != record.byteCount {
-                mismatches.append(record.relativePath)
-                continue
-            }
-            if case .deep = depth {
-                let sourceHash = try? fileHash(sourceFullPath, fileManager: fileManager)
-                let targetHash = try? fileHash(targetFullPath, fileManager: fileManager)
+            if record.sha256 != nil || depthIsDeep(depth) {
+                let sourceHash = try? fileHashNoFollow(sourceFullPath)
+                let targetHash = try? fileHashNoFollow(targetFullPath)
                 if sourceHash == nil || sourceHash != targetHash {
                     mismatches.append(record.relativePath)
                     continue
@@ -116,24 +217,27 @@ enum MigrationResumeService {
         return ValidationReport(verdict: .ready, mismatches: [], verifiedFiles: verified)
     }
 
-    /// Files at or before the receipt cursor in the plan's scan order. An
-    /// unresolvable cursor yields an empty set (validate() separately
-    /// refuses such receipts, so this only guards misuse).
-    static func committedFiles(receipt: MigrationReceipt, plan: MigrationPlan) -> [MigrationFileRecord] {
-        guard let cursor = receipt.lastCompletedPath else { return [] }
-        var committed: [MigrationFileRecord] = []
-        var found = false
-        for record in plan.files {
-            committed.append(record)
-            if record.relativePath == cursor {
-                found = true
-                break
-            }
-        }
-        return found ? committed : []
+    private static func loadPlanIfNeeded(receipt: MigrationReceipt,
+                                         sourcePath: String, targetPath: String) -> MigrationPlan? {
+        // Unstarted tasks retargeted in memory before plan.json rewrite.
+        guard let plan = MigrationCheckpointStore.loadPlan(planID: receipt.id) else { return nil }
+        return plan
     }
 
-    /// Resolves a committed file's TARGET absolute path via its mapping.
+    static func committedFiles(receipt: MigrationReceipt, plan: MigrationPlan) -> [MigrationFileRecord] {
+        guard let cursor = receipt.lastCompletedPath else { return [] }
+        let normalizedCursor = MigrationPathMath.normalizeRelativePath(cursor, allowEmpty: true) ?? cursor
+        var committed: [MigrationFileRecord] = []
+        for record in plan.files {
+            committed.append(record)
+            if (MigrationPathMath.normalizeRelativePath(record.relativePath, allowEmpty: true)
+                ?? record.relativePath) == normalizedCursor {
+                return committed
+            }
+        }
+        return []
+    }
+
     static func targetFullPath(record: MigrationFileRecord, plan: MigrationPlan, targetPath: String) -> String {
         let mapping = MigrationPathMath.mapping(for: record.relativePath, in: plan.mappings)
             ?? plan.mappings[0]
@@ -145,20 +249,30 @@ enum MigrationResumeService {
 
     // MARK: - Primitives
 
-    private static func fileSize(_ path: String, fileManager: FileManager) -> Int64? {
-        var isDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { return nil }
-        let dict = try? fileManager.attributesOfItem(atPath: path)
-        return dict?[.size] as? Int64
+    private static func depthIsDeep(_ depth: ValidationDepth) -> Bool {
+        if case .deep = depth { return true }
+        return false
+    }
+
+    private static func regularFileSize(_ path: String) -> Int64? {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return Int64(st.st_size)
     }
 
     static func fileHash(_ path: String, fileManager: FileManager) throws -> String {
-        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 4 * 1_048_576), !chunk.isEmpty {
-            hasher.update(data: chunk)
+        try fileHashNoFollow(path)
+    }
+
+    private static func fileHashNoFollow(_ path: String) throws -> String {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw CocoaError(.fileReadNoSuchFile)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        defer { close(fd) }
+        guard let hash = MigrationFileCopy.hashOfOpenFileDescriptor(fd) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return hash
     }
 }

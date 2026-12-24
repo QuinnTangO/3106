@@ -6,20 +6,37 @@ All notable user-facing changes are documented in this file.
 
 ### Added
 
-- **MobileGestalt 启动安全门控**：新增 `GestaltBootSafetyPolicy` 纯策略层。身份键（Artwork/ProductType/BoardConfig/CPUType）在 release 中一律拒绝写入；灵动岛、AOD、Apple Intelligence、Liquid Glass、台前调度等启动期能力位默认拒绝“从关闭改为开启”，只允许关闭或保持原生值；仅在已验证机型矩阵内才放行启用。策略层同时接入预设引擎、区域/实验模式与字段编辑器，macOS 策略测试覆盖 619 项。
-- **CacheData 槽位有效性校验**：写入前调用 `validateSingleBooleanSlot`，无效槽位不再静默成功；UI 不会再显示“已开启”但实际未写入。
-- **恢复原厂兼容校验**：`restoreOriginal` 在写盘前校验备份 plist 的 `CacheUUID` 与 `CacheData` 长度；OTA 后跨系统版本的整文件备份会被拒绝，避免把过期缓存写回导致开机失败。
-- **MG 缓存原子写**：新增 `VerifiedFileWriter.write(atomicReplace:)` / `BackupCenter.writeDataAtomically`，MobileGestalt 写入改为同目录临时文件 + fsync + rename；进程中途被杀不会留下半写 plist。无法保留原文件属主时自动回退原位写。
-- **字段编辑器保护**：`ProductType` / `BoardConfig` / `CPUType` / `ModelNumber` / Artwork 容器不可编辑或删除；其他键删除前增加二次确认；字段 plist 导入只有在受保护键与当前值完全一致时才放行。
-- **旁路与监管护栏**：Hex/Plist 编辑器禁止写 `Shared/SystemGroup`、MobileGestalt/CloudConfiguration/SharedDeviceConfiguration plist 及系统路径；监管模式仅在文件已含 MDM 注册键时允许开启。旧的 `MobileGestaltService.apply` / `applyArtworkSubtype` 写入入口在 release 中硬禁用（Debug 保留）。
-- **风险文案**：四语（`zh-Hans` / `en` / `vi` / `ko`）共 1747 键；显示/设备/iPad/高级/智能类最坏情况补充“可能无法开机，需要 DFU/恢复模式”。
+- **iOS 27.3 沙箱后端（`hotd0g`）**：新增第四个 `SandboxBackend`。27.3.0 的 `24C` 系 build（已验证 `24C69`；`24C5049d` 等合法 `24C` build 亦可进入候选，但一律以运行时真实 grant + open/写探针结果为准，探针不过即失败关闭）支持该后端；27.3 beta 1（`24C5037i`）继续走 `worse_query`，`build` 为空串或非 `24C` 格式继续拒绝。覆盖 `/private/var/mobile/{Containers,Media,Library}`（组件级前缀校验，先折叠 `..` 再判根边界），不含 SystemGroup。真实沙箱扩展句柄纳入有上限（96 个）LRU 缓存并在驱逐/重授/释放时真实回收；诊断行报告实时连接状态、已追踪句柄数与最近失败阶段。
+- **后端回退与非容器路径授权**：非容器路径（`Library`、`Media` 下）在原后端不支持或返回非容器拒绝码时自动尝试 `hotd0g` 回退（同样要求真实探针通过）；修复 `withGrant` 在后端授权失败时仍执行闭包的问题，授权失败一律抛错中止。
+- **物理硬件身份救援与纯净化恢复原厂**：新增仅恢复真实硬件身份键的救援入口（只写身份键，不动当前 `CacheUUID`、`CacheVersion` 与 `CacheData` 字节，跨 OTA 也可用于救回此前被伪装过的机型身份）；恢复原厂优先做差异恢复（保留当前缓存布局，剔除原快照不存在的注入残留键），并在检测到原厂快照本身硬件身份与物理 `hw.machine` 不符时拒绝把假身份写回。
+- **内核链可取消与时间预算**：新增取消入口并接入解锁页取消按钮、单次总时间预算（默认 90s）与竞态自旋上限；非白名单 build/SoC 在解锁页禁用内核链按钮并显示原因。
+- **迁移与容器一致性**：开始迁移前实时重解析并传入最新容器路径（已开始写盘的中断任务在原容器消失时拒绝盲切新容器并提示回滚重开）、目标侧逐级目录无符号链接校验、目标映射碰撞与类型冲突预检、不可变标志文件预检、默认拦截运行中的应用执行迁移；容器解析支持 iOS 27.2 `containermanager.identity` 扩展属性只读解析与存在性过滤。
+
+### Changed
+
+- **MobileGestalt 防白苹果统一写盘与兼容门控**：所有 `writeRoot` 写入前核对当前运行库/布局的 `CacheUUID`、`CacheData` 长度与 `CacheVersion`，并在排他访问下做磁盘原始字节变化检测；MG 缓存统一走非预截断原位写（`pwrite` 新字节 → `F_FULLFSYNC` → 精确 `ftruncate` → 再刷盘 → 全量读回比对，任一步出错立即用写前内存原字节重写并刷盘回滚），保留 inode 与属主权限且绝不先截成 0 字节。严格原子替换分支保留原文件 `uid/gid/mode/xattr` 并 `fsync` 父目录，不再静默降级为非原子写。
+- **字段编辑、导入、旁路与恢复防护闭环**：字段编辑器的新增/修改/删除/plist 导入全部接入启动安全策略——除原有身份键外，InternalBuild/SRD、`SiriMode`、`DeviceClass` 等高风险键拒绝改写，禁止新增原快照不存在的键，导入只合并允许的安全键且保留当前布局。统一 `FileEditSafetyPolicy` 规范化路径（解析祖先符号链接、`/var`→`/private/var`、大小写不敏感比较并核对保护路径 inode）并覆盖文件管理、文件替换与 Hex/Plist 编辑器。恢复操作在备份中心记录并校验 `osBuild` 与 MG 兼容钩子，SQLite 恢复不再原地截断活动 `-wal` 且在文件被占用时拒绝恢复；启动早期在注册 MG 校验钩子后回放未完成写入日志。旧的 `MobileGestaltEditorView` 在 release 编译期移除。
+- **监管模式永久禁止零售机开启**：服务层与界面一并禁用 `IsSupervised=true`（防重启后进入 Setup Assistant 403 远程管理循环），保留监管审计与关闭虚假监管/残留清理；收紧真 MDM 判定，`CloudConfigurationUIComplete` 单独存在不再视为 MDM 证据。
+- **旧机型实验身份伪装停用**：移除旧机型 Siri 全机身份伪装按钮入口，身份键硬拒保持不变，避免全机身份伪装引发语音资源错配或循环重启。
+- **`worse_query` 授权交换同步加固**：改用非阻塞排他锁（`LOCK_EX | LOCK_NB`），锁忙返回专用忙码由上层短退避重试且绝不触发缓存重置；Begin/Recover 内部不再自动重置访问缓存，显式重置也只把原目录隔离改名保留而不删除数据；`symlink` 失败立即原地回滚，恢复失败释放本次 token 并返回专用错误码不缓存假成功句柄；关键目录移动与 marker 删除严格按先 `fsync` 目录再推进顺序；修正 NFD 链接路径比较与 64 位 `st_dev`；收敛已知正常 flags 候选；支持范围补充 `26.7.3` 与精确 build `23G90`（`26.6.2`），并增加已修补 build train 防护。
+- **内核链防 panic 与越界写**：`offsets_init` 检查全部 `sysctlbyname` 返回值并拒绝未识别芯片（删除未知 SoC 回退默认基线偏移）；内核链增加精确 build + SoC 白名单前置检查，非白名单 build fail-closed；一旦进入 OOB 污染阶段后失败，绝不 close socket 或释放内部对象引用，并持久化「内核已污染需重启」标记绑定 `kern.boottime`（强杀 App 重开但手机未重启仍保持锁定，真正重启后自动解除）；去除标签多槽位共享同一指针复制与启发式猜 `ucred` 偏移写，凭据链读写加双向内核地址范围校验，内核基址扫描限制最大页数与地址下界并在关闭 fd 后清零。
+- **IOSurface UAF 探针加固**：进程级互斥拒绝并发重复运行；仅保留异步调用探测形状，每次关闭服务连接前先注销；唤醒端口限队列长度并限超时排空、接收加超时与总预算；如实标注探测可能短暂改变服务引用状态，去掉「纯只读、绝不改变内核状态」表述。
+- **文件管理、文件替换、清理与备份包安全**：文件管理所有变更入口统一过路径保护并传递 `readOnly`（修复子页浏览丢失只读标志），保护容器结构目录不被改名/删除，SQLite 主库与 `-wal/-shm/-journal` 整组操作，删除符号链接只 unlink 链接本身不跟随。文件替换强制安全快照并走安全写入，恢复改为先落临时文件再原子替换且记录 `osBuild` 与恢复前路径复核，不再先移走目标留空缺窗口。清理器接线受保护应用集合、默认只清第三方用户应用缓存、排除系统/SpringBoard/扩展容器、跳过运行中应用、dirfd 无跟随删除与扫描期 `(dev,ino)` 复核，预算截断结果不写入精确体积缓存。配置备份包 `.3106cfg` 校验严格相对路径并拒绝包内未声明文件；ZIP 严格核验全部 EOCD 候选（注释恰好到 EOF、中央目录吻合、多候选歧义拒绝）并统一在私有同级 staging 解压完成后原子发布；AdLock 回执恢复原 `st_mode` 权限位且不跟随符号链接。
+- **风险文案与多语言**：四语（`zh-Hans` / `en` / `vi` / `ko`）共 1789 键；新增内核对齐拒绝、需重启设备解锁、文件只读/保护目录、监管禁开说明与物理身份救援文案。
+
+### Fixed
+
+- 修复 hotd0g 真实扩展句柄只进不出可能耗尽进程扩展额度、写探针忽略 `unlinkat` 失败导致可写假成功、容器相对路径回退不足、XPC 失效回调误清新连接与超时死等、大目录百万级 inode 扫描卡死等问题。
+- 修复文件浏览子页面丢失 `readOnly` 后只读目录仍可写、文件替换恢复中断导致目标文件缺失、迁移解析了新容器路径却仍用旧 `InstalledApp` 扫描/写入、迁移目标侧遍历跟随符号链接可能越界删写容器外目录等问题。
+- 修复迁移孤儿临时文件清理与目录 fd 打开参数不匹配导致清理失效，以及官方迁移测试中多 receipt 共享目标路径时随机挑选旧 receipt 导致的偶发断言失败（明确跟踪本块中断计划 ID）。
 
 ### Verification
 
-- `bash Tests/run_policy_tests.sh`：619 项通过（含启动安全策略、恢复兼容、旁路路径守卫）。
+- `bash Tests/run_policy_tests.sh`：通过（本地化键集/重复键/格式符四语对齐、沙箱静态护栏、**837** 项策略与写盘安全断言）。
+- `bash Tests/run_migration_tests.sh`：通过（**95** 项迁移检查，含目标符号链接零越界写删实证、`EPERM` 内容一致保留、碰撞预检、运行中拦截、旧 JSON 解码兼容；套件连续 10 次运行全部通过）。
 - `bash Tests/run_sandbox_static_tests.sh`：通过。
-- Release `xcodebuild`（iOS 27.1 SDK，无签名）通过。
-- 真机验证：未执行（需按真机分阶段清单在 18.5 / 27.2.1 上验证只读、安全写与能力位往返）。
+- `xcodebuild` Debug 与 Release（iOS 27.3 SDK，无签名）均构建通过；Release `.app` 含 `zh-Hans` / `en` / `vi` / `ko` 四个 `.lproj`，Release 二进制中 `MobileGestaltEditorView` 符号为 0。
+- 真机验证：本轮未执行真机测试。hotd0g 在 27.3 RC（`24C69`）及其他 `24C` build 上的实际成功率待 issue #3 回报；内核链（iOS 17/18 白名单 build）与 MG 安全写/恢复仍需真机分阶段验证后再发正式版。
 
 ## [3.2.12 (40)] - 2026-11-27
 

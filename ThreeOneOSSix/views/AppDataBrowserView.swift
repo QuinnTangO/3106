@@ -149,6 +149,7 @@ struct AppDataBrowserView: View {
                         containerPath: destination.containerPath,
                         title: destination.title,
                         bundleID: destination.bundleID,
+                        readOnly: destination.readOnly,
                         filesTabSession: $tabSession
                     )
                 } else {
@@ -157,11 +158,42 @@ struct AppDataBrowserView: View {
                         startPath: destination.startPath,
                         title: destination.title,
                         bundleID: destination.bundleID,
+                        readOnly: destination.readOnly,
                         filesTabSession: $tabSession
                     )
                 }
             }
+        .onAppear { sanitizeRestoredTabDestinations() }
         }
+    }
+
+    private func sanitizeRestoredTabDestinations() {
+        var changed = false
+        var sanitized = tabSession
+        for tab in tabSession.tabs {
+            var path = tab.navigationPath
+            for index in path.indices {
+                let dest = path[index]
+                guard !dest.containerPath.isEmpty else { continue }
+                var st = stat()
+                let rootPath = FileBrowserView.normalizedBrowserPath(dest.containerPath)
+                let startPath = FileBrowserView.normalizedBrowserPath(dest.startPath)
+                let rootOK = lstat(rootPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+                let inside = FileBrowserView.isPathContained(startPath, inside: rootPath)
+                if !rootOK || !inside {
+                    path[index] = FileBrowserDestination(
+                        containerPath: rootOK ? rootPath : dest.containerPath,
+                        startPath: rootOK ? rootPath : dest.startPath,
+                        title: dest.title,
+                        bundleID: dest.bundleID,
+                        readOnly: true
+                    )
+                    changed = true
+                }
+            }
+            if changed { sanitized.setNavigationPath(path, for: tab.id) }
+        }
+        if changed { tabSession = sanitized }
     }
 
     private func navigationPath(for tabID: UUID) -> Binding<[FileBrowserDestination]> {

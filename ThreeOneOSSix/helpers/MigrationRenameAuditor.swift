@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Configuration rename audit (design inspired by WCMigrate's
 /// ConfigurationRenaming; independent implementation).
@@ -24,6 +25,7 @@ enum MigrationRenameAuditor {
     enum AuditError: Error, Equatable {
         case plistUnreadable(String)
         case containerMissing
+        case symlinkRejected(String)
     }
 
     // MARK: - Scan
@@ -34,31 +36,35 @@ enum MigrationRenameAuditor {
     static func audit(sourceContainerPath: String, targetContainerPath: String,
                       token: CancellationToken? = nil,
                       fileManager: FileManager = .default) throws -> [Finding] {
-        guard fileManager.fileExists(atPath: targetContainerPath) else {
-            throw AuditError.containerMissing
-        }
+        let targetRoot = MigrationPathMath.canonicalContainerPath(targetContainerPath)
+        let sourcePrefix = MigrationPathMath.canonicalContainerPath(sourceContainerPath)
+        var rootStat = stat()
+        guard lstat(targetRoot, &rootStat) == 0 else { throw AuditError.containerMissing }
+        guard (rootStat.st_mode & S_IFMT) == S_IFDIR else { throw AuditError.symlinkRejected(targetRoot) }
         var findings: [Finding] = []
+        var seenRelative = Set<String>()
         for searchRoot in ["Library/Preferences", "Documents"] {
-            let root = (targetContainerPath as NSString).appendingPathComponent(searchRoot)
-            guard fileManager.fileExists(atPath: root) else { continue }
+            let root = (targetRoot as NSString).appendingPathComponent(searchRoot)
             var plistPaths: [String] = []
-            collectPlists(root, into: &plistPaths, fm: fileManager)
+            try collectPlists(root, into: &plistPaths, fm: fileManager)
             for path in plistPaths {
                 try token?.check()
                 let data = try? Data(contentsOf: URL(fileURLWithPath: path))
                 guard let data = data,
-                      data.range(of: Data(sourceContainerPath.utf8)) != nil else { continue }
-                let relative = String(path.dropFirst(targetContainerPath.count + 1))
+                      data.range(of: Data(sourcePrefix.utf8)) != nil else { continue }
+                let rawRelative = String(path.dropFirst(targetRoot.count + 1))
+                guard let relative = MigrationPathMath.normalizeRelativePath(rawRelative),
+                      seenRelative.insert(relative).inserted else { continue }
                 findings.append(Finding(
                     id: UUID(),
                     plistRelativePath: relative,
-                    oldPrefix: sourceContainerPath,
-                    newPrefix: targetContainerPath,
-                    occurrenceCount: occurrenceCount(of: sourceContainerPath, in: data)
+                    oldPrefix: sourcePrefix,
+                    newPrefix: targetRoot,
+                    occurrenceCount: occurrenceCount(of: sourcePrefix, in: data)
                 ))
             }
         }
-        return findings
+        return findings.sorted { $0.plistRelativePath < $1.plistRelativePath }
     }
 
     // MARK: - Apply
@@ -70,12 +76,24 @@ enum MigrationRenameAuditor {
                       targetContainerPath: String,
                       token: CancellationToken? = nil,
                       fileManager: FileManager = .default) throws {
+        let rootPath = MigrationPathMath.canonicalContainerPath(targetContainerPath)
+        let rootFD = try MigrationDirFD.openRoot(rootPath)
+        defer { close(rootFD) }
+        var appliedPaths = Set<String>()
         for finding in findings {
             try token?.check()
-            let fullPath = (targetContainerPath as NSString)
-                .appendingPathComponent(finding.plistRelativePath)
+            guard let relative = MigrationPathMath.normalizeRelativePath(finding.plistRelativePath),
+                  appliedPaths.insert(relative).inserted else { continue }
+            let parentRel = (relative as NSString).deletingLastPathComponent
+            let parentFD = try MigrationDirFD.openDirectoryFD(rootFD: rootFD, relativePath: parentRel)
+            defer { close(parentFD) }
+            guard let st = MigrationDirFD.lstatAt(parentFD, (relative as NSString).lastPathComponent),
+                  (st.st_mode & S_IFMT) != S_IFLNK else {
+                throw AuditError.symlinkRejected(relative)
+            }
+            let fullPath = (rootPath as NSString).appendingPathComponent(relative)
             guard var data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)) else {
-                throw AuditError.plistUnreadable(finding.plistRelativePath)
+                throw AuditError.plistUnreadable(relative)
             }
             let oldBytes = Data(finding.oldPrefix.utf8)
             let newBytes = Data(finding.newPrefix.utf8)
@@ -91,16 +109,23 @@ enum MigrationRenameAuditor {
 
     // MARK: - Primitives
 
-    private static func collectPlists(_ root: String, into result: inout [String], fm: FileManager) {
-        guard let names = try? fm.contentsOfDirectory(atPath: root) else { return }
-        for name in names {
-            let full = (root as NSString).appendingPathComponent(name)
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: full, isDirectory: &isDir) else { continue }
-            if isDir.boolValue {
-                collectPlists(full, into: &result, fm: fm)
-            } else if name.hasSuffix(".plist") {
-                result.append(full)
+    private static func collectPlists(_ root: String, into result: inout [String], fm: FileManager) throws {
+        var stack: [(String, Int)] = [(root, 0)]
+        while let (dir, depth) = stack.popLast() {
+            var dirStat = stat()
+            guard lstat(dir, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR else { continue }
+            guard depth < 128 else { continue }
+            let names = (try? fm.contentsOfDirectory(atPath: dir))?.sorted() ?? []
+            for name in names {
+                let full = (dir as NSString).appendingPathComponent(name)
+                var st = stat()
+                guard lstat(full, &st) == 0 else { continue }
+                let kind = st.st_mode & S_IFMT
+                if kind == S_IFDIR {
+                    stack.append((full, depth + 1))
+                } else if kind == S_IFREG, name.hasSuffix(".plist") {
+                    result.append(full)
+                }
             }
         }
     }

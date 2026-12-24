@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Darwin
 
 /// Full-workspace backup (`.3106fullbackup`): one zip bundling every
 /// critical workspace the app can modify, with a top-level manifest and
@@ -12,10 +14,43 @@ import Foundation
 enum FullBackupService {
 
     struct FullBackupManifest: Codable, Equatable {
+        let version: Int
         let createdAt: Date
         let appVersion: String
         let osBuild: String
         let entries: [String]   // relative archive paths included
+        /// Manifest v2 per-file SHA-256 keyed by archive-relative file path.
+        let fileHashes: [String: String]
+
+        init(
+            version: Int = 2,
+            createdAt: Date,
+            appVersion: String,
+            osBuild: String,
+            entries: [String],
+            fileHashes: [String: String] = [:]
+        ) {
+            self.version = version
+            self.createdAt = createdAt
+            self.appVersion = appVersion
+            self.osBuild = osBuild
+            self.entries = entries
+            self.fileHashes = fileHashes
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case version, createdAt, appVersion, osBuild, entries, fileHashes
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+            createdAt = try c.decode(Date.self, forKey: .createdAt)
+            appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "?"
+            osBuild = try c.decodeIfPresent(String.self, forKey: .osBuild) ?? ""
+            entries = try c.decodeIfPresent([String].self, forKey: .entries) ?? []
+            fileHashes = try c.decodeIfPresent([String: String].self, forKey: .fileHashes) ?? [:]
+        }
     }
 
     struct Entry: Identifiable, Equatable {
@@ -28,12 +63,16 @@ enum FullBackupService {
         case nothingToBackUp
         case invalidArchive
         case manifestMissing
+        case hashMismatch(String)
+        case osBuildMismatch
 
         var errorDescription: String? {
             switch self {
             case .nothingToBackUp: return "fullbackup.error.empty"
             case .invalidArchive: return "fullbackup.error.invalid"
             case .manifestMissing: return "fullbackup.error.no_manifest"
+            case .hashMismatch: return "fullbackup.error.hash_mismatch"
+            case .osBuildMismatch: return "fullbackup.error.os_build_mismatch"
             }
         }
     }
@@ -117,27 +156,6 @@ enum FullBackupService {
         let stamp = Int(Date().timeIntervalSince1970 * 1000)
         let archiveURL = backupsDirectory.appendingPathComponent("full-\(stamp).3106fullbackup")
 
-        // The manifest rides inside the archive: stage a manifest file and
-        // include it in the writer's item list.
-        let manifest = FullBackupManifest(
-            createdAt: Date(),
-            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
-            osBuild: AppInfo.osBuild,
-            entries: scope.map(\.archivePath)
-        )
-        let manifestURL = backupsDirectory.appendingPathComponent(".fullmanifest-\(UUID().uuidString).plist")
-        let manifestData = try PropertyListSerialization.data(
-            fromPropertyList: [
-                "createdAt": manifest.createdAt,
-                "appVersion": manifest.appVersion,
-                "osBuild": manifest.osBuild,
-                "entries": manifest.entries,
-            ],
-            format: .xml, options: 0
-        )
-        try manifestData.write(to: manifestURL, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: manifestURL) }
-
         // The writer names archive entries after each source's last path
         // component; to keep stable archive paths, stage a mirrored tree.
         let staging = backupsDirectory.appendingPathComponent(".stage-\(UUID().uuidString)", isDirectory: true)
@@ -169,8 +187,30 @@ enum FullBackupService {
             try FileManager.default.copyItem(at: sourceURL, to: destination)
             items.append(destination)
         }
-        items.append(staging.appendingPathComponent("BackupManifest.plist"))
-        try manifestData.write(to: items.last!, options: .atomic)
+        // Manifest v2: per-file SHA-256 computed over staged regular files.
+        let fileHashes = try computeHashes(under: staging, relativeTo: staging, excludingManifest: true)
+        let manifest = FullBackupManifest(
+            version: 2,
+            createdAt: Date(),
+            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
+            osBuild: AppInfo.osBuild,
+            entries: scope.map(\.archivePath),
+            fileHashes: fileHashes
+        )
+        let manifestData = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "version": manifest.version,
+                "createdAt": manifest.createdAt,
+                "appVersion": manifest.appVersion,
+                "osBuild": manifest.osBuild,
+                "entries": manifest.entries,
+                "fileHashes": manifest.fileHashes,
+            ],
+            format: .xml, options: 0
+        )
+        let stagedManifest = staging.appendingPathComponent("BackupManifest.plist")
+        try manifestData.write(to: stagedManifest, options: .atomic)
+        items.append(stagedManifest)
 
         let tempURL = backupsDirectory.appendingPathComponent(".tmp-\(UUID().uuidString)")
         _ = try ZIPArchiveWriter.write(items: items, to: tempURL)
@@ -226,23 +266,32 @@ enum FullBackupService {
             .appendingPathComponent("3106-full-restore-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
 
-        _ = try ZIPArchiveExtractor.extract(archiveURL: backup.fileURL, into: scratch)
+        // SecureZIPArchive validates EOCD/paths/symlinks/limits and extracts
+        // into the exact scratch root. Undeclared archive paths are ignored
+        // below because only manifest `entries` are ever visited.
+        _ = try SecureZIPArchive.extract(archiveURL: backup.fileURL, destinationURL: scratch, limits: .fullBackup)
 
-        // Verify the manifest: the staged top-level copy wins over any
-        // same-named file nested inside PatchWorkspace content.
         let topLevelManifest = scratch.appendingPathComponent("BackupManifest.plist")
-        let manifestCandidates = FileManager.default.fileExists(atPath: topLevelManifest.path)
-            ? [topLevelManifest]
-            : findFiles(named: "BackupManifest.plist", under: scratch)
-        guard let manifestURL = manifestCandidates.first,
-              let data = try? Data(contentsOf: manifestURL),
+        guard FileManager.default.fileExists(atPath: topLevelManifest.path),
+              let data = try? Data(contentsOf: topLevelManifest),
               let plist = try? PropertyListSerialization.propertyList(
                   from: data, options: [], format: nil
               ) as? [String: Any],
               let entries = plist["entries"] as? [String] else {
             throw FullBackupError.manifestMissing
         }
+        let manifestURL = topLevelManifest
         let manifestDir = manifestURL.deletingLastPathComponent()
+        let fileHashes = (plist["fileHashes"] as? [String: String]) ?? [:]
+        let manifestOSBuild = (plist["osBuild"] as? String) ?? ""
+
+        // Preflight ALL declared entries before touching live targets:
+        // safe relative paths, per-file v2 SHA-256 (legacy manifests with no
+        // hashes refuse restore), and osBuild match for MG/system config.
+        try preflightRestore(
+            entries: entries, manifestDir: manifestDir,
+            fileHashes: fileHashes, manifestOSBuild: manifestOSBuild
+        )
 
         var restoredBackupCenter = false
         // Track aside parents so each gets pruned (asides live next to their
@@ -329,7 +378,10 @@ enum FullBackupService {
                 try fm.copyItem(at: source, to: targetURL)
             } else {
                 // Regular file: verified pipeline (auto-backup + read-back).
-                let payload = try Data(contentsOf: source)
+                var payload = try Data(contentsOf: source)
+                if targetURL.lastPathComponent.lowercased() == "cloudconfigurationdetails.plist" {
+                    payload = try preservingCurrentIsSupervised(payload, currentTarget: targetURL)
+                }
                 try writeVerified(
                     payload,
                     to: targetURL,
@@ -340,12 +392,32 @@ enum FullBackupService {
         } catch {
             // Roll the rename back so the live path is never left missing.
             if let asideURL {
+                if fm.fileExists(atPath: targetPath) { try? fm.removeItem(at: targetURL) }
                 try? fm.moveItem(at: asideURL, to: targetURL)
             }
             throw error
         }
-        // Copy succeeded; the aside is superseded but kept for manual
-        // recovery (pruned to the newest 4 per parent).
+    }
+
+    /// Keeps the device's CURRENT `IsSupervised` value when restoring a
+    /// CloudConfigurationDetails.plist backup so a previously polluted backup
+    /// cannot re-introduce fake supervision / Setup 403 on next boot.
+    private static func preservingCurrentIsSupervised(_ payload: Data, currentTarget: URL) throws -> Data {
+        var format = PropertyListSerialization.PropertyListFormat.binary
+        guard var incoming = try? PropertyListSerialization.propertyList(from: payload, options: [], format: &format) as? [String: Any] else {
+            throw FullBackupError.invalidArchive
+        }
+        let currentData = (try? Data(contentsOf: currentTarget)) ?? Data()
+        let current = (try? PropertyListSerialization.propertyList(from: currentData, options: [], format: nil) as? [String: Any]) ?? nil
+        let currentValue = current?["IsSupervised"] as? NSNumber
+        if let currentValue {
+            incoming["IsSupervised"] = currentValue
+        } else if (incoming["IsSupervised"] as? NSNumber)?.boolValue == true {
+            // Current plist absent: never restore IsSupervised=true.
+            incoming["IsSupervised"] = NSNumber(value: false)
+            ActivityHistory.log(.restore, feature: "fullbackup", "clamped backup IsSupervised to false because current cloud config is absent")
+        }
+        return try PropertyListSerialization.data(fromPropertyList: incoming, format: format, options: 0)
     }
 
     private static func isTree(_ url: URL) -> Bool {
@@ -354,26 +426,130 @@ enum FullBackupService {
             && isDirectory.boolValue
     }
 
-    /// Verified write with optional Gestalt exclusive locking.
+    /// Verified write. MG cache files go through running-library layout /
+    /// CacheUUID / CacheData length / CacheVersion compatibility validation
+    /// and safe NON-pretruncating in-place write (`atomicReplace: false`).
     private static func writeVerified(
         _ data: Data,
         to target: URL,
         gestaltExclusive: Bool,
         label: String
     ) throws {
+        let isMG = BackupCenter.isMobileGestaltTarget(target.path) || gestaltExclusive
         let perform = {
+            if isMG {
+                guard let currentData = FileManager.default.contents(atPath: target.path),
+                      let currentRoot = try? PropertyListSerialization.propertyList(from: currentData, options: [], format: nil) as? [String: Any],
+                      let afterRoot = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                      case .success(let layout) = MGCacheDataCoordinator.shared.libraryLayout() else {
+                    throw MobileGestaltError.backupIncompatible
+                }
+                try GestaltPlistIO.validateMGWriteCompatibility(
+                    beforeRoot: currentRoot, afterRoot: afterRoot,
+                    layout: layout, enforceCacheExtraPolicy: false
+                )
+            }
             _ = try VerifiedFileWriter.write(
                 data,
                 to: target,
                 feature: .gestalt,
-                reason: "full-restore:\(label)"
+                reason: "full-restore:\(label)",
+                atomicReplace: false
             )
         }
-        if gestaltExclusive {
+        if gestaltExclusive || isMG {
             try GestaltPlistIO.withExclusiveAccess(perform)
         } else {
             try perform()
         }
+    }
+
+    // MARK: - Manifest v2 hashing & preflight
+
+    private static func isSafeArchiveRelativePath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\0") else { return false }
+        return !path.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0 == ".." })
+    }
+
+    private static func relativePath(of file: URL, to base: URL) -> String {
+        let root = base.standardizedFileURL.path + "/"
+        let p = file.standardizedFileURL.path
+        return p.hasPrefix(root) ? String(p.dropFirst(root.count)) : file.lastPathComponent
+    }
+
+    private static func computeHashes(
+        under root: URL, relativeTo base: URL, excludingManifest: Bool
+    ) throws -> [String: String] {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [], errorHandler: { _, _ in false }
+        ) else { throw FullBackupError.invalidArchive }
+
+        var result: [String: String] = [:]
+        for case let url as URL in enumerator {
+            let vals = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            if vals.isSymbolicLink == true { throw FullBackupError.invalidArchive }
+            guard vals.isRegularFile == true else { continue }
+            if excludingManifest && relativePath(of: url, to: base) == "BackupManifest.plist" { continue }
+            let key = relativePath(of: url, to: base)
+            result[key] = try sha256File(url)
+        }
+        return result
+    }
+
+    private static func sha256File(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func preflightRestore(
+        entries: [String],
+        manifestDir: URL,
+        fileHashes: [String: String],
+        manifestOSBuild: String
+    ) throws {
+        let fm = FileManager.default
+        for entry in entries {
+            guard isSafeArchiveRelativePath(entry) else { throw FullBackupError.invalidArchive }
+            guard let target = restoreTarget(forArchivePath: entry) else { continue }
+
+            // Cross-osBuild never restores MG or system supervision config.
+            let isSensitive = target.isGestaltPlist || entry.hasPrefix("ConfigurationProfiles/")
+            if isSensitive {
+                guard !manifestOSBuild.isEmpty, manifestOSBuild == AppInfo.osBuild else {
+                    throw FullBackupError.osBuildMismatch
+                }
+            }
+
+            let source = manifestDir.appendingPathComponent(entry)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: source.path, isDirectory: &isDir) else {
+                throw FullBackupError.manifestMissing
+            }
+            if isDir.boolValue {
+                let hashes = try computeHashes(under: source, relativeTo: manifestDir, excludingManifest: false)
+                // Also rejects unhashed files under a declared entry: every
+                // regular file we would restore must be declared & hashed.
+                for (rel, digest) in hashes {
+                    guard let expected = fileHashes[rel], !expected.isEmpty, expected == digest else {
+                        throw FullBackupError.hashMismatch(rel)
+                    }
+                }
+            } else {
+                let digest = try sha256File(source)
+                guard let expected = fileHashes[entry], !expected.isEmpty, expected == digest else {
+                    throw FullBackupError.hashMismatch(entry)
+                }
+            }
+        }
+        // All declared app targets here are MG, cloud config, patch workspace
+        // and BackupCenter index — no third-party app containers to stop.
     }
 
     /// Map an archive-relative path back to its live location. Must mirror

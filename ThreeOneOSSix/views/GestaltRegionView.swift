@@ -10,16 +10,12 @@ struct GestaltRegionView: View {
     @State private var snapshot: GestaltRegionService.RegionSnapshot?
     @State private var isBusy = false
     @State private var showNativeConfirmation = false
-    @State private var showExperimentalConfirmation = false
+    @State private var showIdentityRescueConfirmation = false
     @State private var showRegionSwitchConfirmation = false
     @State private var pendingRegion: RegionTarget?
     @State private var selectedRegionCode: String = "LL"
     @State private var activeAlert: RegionAlert?
     @State private var hasLoaded = false
-    // Observable via SwiftUI: a plain UserDefaults read inside body would
-    // never re-render when the Settings toggle flips.
-    @AppStorage(FeatureVisibility.developerModeStorageKey) private var experimentalEnabled = false
-
     private var currentNativeModel: GestaltSiriModel? {
         guard let machine = snapshot?.machine else { return nil }
         return GestaltRegionService.siriNativeModels.first { $0.id == machine }
@@ -55,14 +51,16 @@ struct GestaltRegionView: View {
                 applyNative()
             }
         }
-        .sheet(isPresented: $showExperimentalConfirmation) {
-            RiskConfirmationView(
-                titleKey: "gestalt.region.experimental_confirm_title",
-                riskKey: "risk.gestalt.regionExperimental",
-                confirmActionKey: "common.confirm"
-            ) {
-                applyExperimental()
+        .alert(
+            language.text("gestalt.identity.restore_physical"),
+            isPresented: $showIdentityRescueConfirmation
+        ) {
+            Button(language.text("gestalt.identity.restore_physical")) {
+                applyPhysicalIdentityRescue()
             }
+            Button(language.text("common.cancel"), role: .cancel) {}
+        } message: {
+            Text(language.text("gestalt.identity.restore_physical_detail"))
         }
         .sheet(isPresented: $showRegionSwitchConfirmation) {
             RiskConfirmationView(
@@ -223,31 +221,21 @@ struct GestaltRegionView: View {
     }
 
     private var experimentalSection: some View {
-        // Hidden entirely until the user opts in via Settings → 实验功能.
-        // @AppStorage drives invalidation: flipping the toggle updates the
-        // section immediately.
-        Group {
-            if experimentalEnabled {
-                Section {
-                    let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-                    if osMajor < 27 {
-                        Text(language.text("gestalt.region.error.needs_ios27"))
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button(role: .destructive) {
-                            showExperimentalConfirmation = true
-                        } label: {
-                            Label(language.text("gestalt.region.experimental_apply"), systemImage: "exclamationmark.triangle")
-                        }
-                        .disabled(isBusy || (snapshot?.machine.hasPrefix("iPad") == true && currentIPadModel == nil))
-                    }
-                } header: {
-                    Label(language.text("gestalt.region.experimental_header"), systemImage: "flask")
-                } footer: {
-                    Text(language.text("gestalt.region.experimental_footer"))
-                }
+        // Full-machine experimental spoofing is permanently retired (voice
+        // resource / Face ID / identity corruption). Replace the old toggle +
+        // doomed red button with a concise notice and the safe physical rescue.
+        Section {
+            Text(language.text("gestalt.region.experimental_disabled_notice"))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button {
+                showIdentityRescueConfirmation = true
+            } label: {
+                Label(language.text("gestalt.identity.restore_physical"), systemImage: "checkmark.shield")
             }
+            .disabled(isBusy)
+        } header: {
+            Label(language.text("gestalt.region.experimental_header"), systemImage: "shield.lefthalf.filled")
         }
     }
 
@@ -333,29 +321,22 @@ struct GestaltRegionView: View {
         }
     }
 
-    /// Experimental mode needs a spoof target. iPhones pick the native-AI
-    /// profile closest to their family; the UI flow applies the first
-    /// verified profile (YumEdit applies a user-selected one — the choice
-    /// UI lands with the region editor refinement pass).
-    private func applyExperimental() {
+    private func applyPhysicalIdentityRescue() {
         isBusy = true
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let machine = snapshot?.machine ?? ""
-                let isPad = machine.hasPrefix("iPad")
-                let table = isPad ? GestaltRegionService.siriIPadModels : GestaltRegionService.siriNativeModels
-                guard let target = table.first else {
-                    throw GestaltRegionError.unknownMachine
-                }
-                try GestaltRegionService.applySiriAIExperimental(spoofModel: target)
+                try MobileGestaltService.restorePhysicalHardwareIdentity()
                 let loaded = try? GestaltRegionService.snapshot()
                 DispatchQueue.main.async {
                     snapshot = loaded
                     isBusy = false
+                    SoundEffects.play(.success)
+                    activeAlert = .message(language.text("gestalt.identity.restored"))
                 }
             } catch {
                 DispatchQueue.main.async {
                     isBusy = false
+                    SoundEffects.play(.failure)
                     activeAlert = .message(language.errorText(error))
                 }
             }

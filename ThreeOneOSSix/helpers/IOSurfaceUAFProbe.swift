@@ -1,6 +1,11 @@
 import Foundation
 
-/// Verdict of the read-only IOSurfaceRoot registry probe (CVE-2026-112477).
+/// Verdict of the IOSurfaceRoot registry state-machine probe (CVE-2026-112477).
+///
+/// This probe is NOT read-only: selector 17 temporarily inserts registry
+/// entries and selector 18 unlinks them (including a cleanup sel18 before every
+/// user-client close). Only heap grooming and concurrent Metal walk stages are
+/// omitted.
 ///
 /// Pure model layer: no IOKit or C bridging lives here, so `Tests/main.swift`
 /// can compile this file with `swiftc` and exercise the mapping on macOS.
@@ -45,10 +50,12 @@ struct IOSurfaceUAFResult: Equatable {
     let build: String
     let machine: String
     let at: Date
+    var cancelled: Bool = false
 
     var detail: String {
         var parts = ["\(ok)/\(total)", "shape=\(shape)", "\(elapsedMS)ms"]
         if timedOut { parts.append("timeout") }
+        if cancelled { parts.append("cancelled") }
         if let failCodes { parts.append(failCodes.summary) }
         return parts.joined(separator: ", ")
     }
@@ -56,6 +63,8 @@ struct IOSurfaceUAFResult: Equatable {
 
 enum IOSurfaceUAFProbe {
     static let iterations = 120
+    /// Honest localized note describing that sel17/sel18 mutate registry state.
+    static let safetyNoteKey = "diag.uaf.note_safe"
 
     /// Maps the raw counters to a verdict. Pure and testable.
     static func verdict(

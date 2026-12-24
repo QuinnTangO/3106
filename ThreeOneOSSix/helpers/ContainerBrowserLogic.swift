@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum ContainerDiscoveryMerger {
     static func canonicalPath(_ rawPath: String) -> String {
@@ -314,5 +315,214 @@ enum ApplicationBundleMetadataReader {
             displayName: displayName,
             version: version
         )
+    }
+}
+
+// MARK: - Container manager identity xattr (iOS 27.2+, read-only)
+
+enum ContainerIdentityAttribute {
+    /// Parses `com.apple.containermanager.identity` (WQFiles ad71115 format):
+    /// UTF-8 text lines (`v: 01`, `schema: 002`, `uuid: …`, `identifier: …`).
+    /// Exactly one well-formed, whitespace-free `identifier:` line is required.
+    static func parse(xattrData: Data) -> String? {
+        guard !xattrData.isEmpty, xattrData.count <= 4096,
+              let text = String(data: xattrData, encoding: .utf8) else {
+            return nil
+        }
+        var found: String?
+        // Foundation componentsSeparatedBy: splits CRLF too (\r\n is one
+        // Swift Character grapheme, so split(separator: "\n") misses it).
+        for raw in text.components(separatedBy: "\n") {
+            let line = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("identifier:") else { continue }
+            let value = String(line.dropFirst("identifier:".count))
+                .trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty,
+                  value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+                return nil
+            }
+            guard found == nil else { return nil }
+            found = value
+        }
+        return found
+    }
+}
+
+func parseContainerManagerIdentity(xattrData: Data) -> String? {
+    ContainerIdentityAttribute.parse(xattrData: xattrData)
+}
+
+// MARK: - Pure target-path normalization and collision checks
+
+enum MigrationTargetSafetyPolicy {
+    enum Error: Swift.Error, Equatable {
+        case invalidRelativePath(String)
+        case symlinkRejected(String)
+        case outsideRoot(String)
+        case fileMissing(String)
+        case operationFailed(String)
+    }
+
+    static func normalizeRelativePath(_ raw: String, allowEmpty: Bool = false) -> String? {
+        guard !raw.contains("\0"), !raw.hasPrefix("/") else { return nil }
+        var parts: [String] = []
+        for component in raw.split(separator: "/", omittingEmptySubsequences: true).map(String.init) {
+            if component == ".." { return nil }
+            if component == "." || component.isEmpty { continue }
+            parts.append(component)
+        }
+        if parts.isEmpty { return allowEmpty ? "" : nil }
+        return parts.joined(separator: "/")
+    }
+
+    static func canonicalContainerPath(_ raw: String) -> String {
+        var path = (raw as NSString).standardizingPath
+        if path == "/var" || path.hasPrefix("/var/") {
+            path = "/private" + path
+        }
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
+    static func hasImmutableFlags(_ flags: UInt32) -> Bool {
+        let mask = UInt32(SF_IMMUTABLE) | UInt32(UF_IMMUTABLE)
+            | UInt32(SF_APPEND) | UInt32(UF_APPEND)
+        return (flags & mask) != 0
+    }
+
+    /// Detects duplicate normalized targets and file-vs-descendant collisions.
+    static func targetPathCollisions(_ entries: [(relativePath: String, isDirectory: Bool)]) -> [String] {
+        var seen: [String: String] = [:]
+        var files = Set<String>()
+        var allPaths = Set<String>()
+        var conflicts = Set<String>()
+        for entry in entries {
+            guard let normalized = normalizeRelativePath(entry.relativePath) else {
+                conflicts.insert(entry.relativePath)
+                continue
+            }
+            if seen[normalized] != nil {
+                conflicts.insert(normalized)
+            } else {
+                seen[normalized] = entry.relativePath
+            }
+            allPaths.insert(normalized)
+            if !entry.isDirectory { files.insert(normalized) }
+        }
+        for path in allPaths {
+            var components = path.split(separator: "/").map(String.init)
+            while components.count > 1 {
+                components.removeLast()
+                let ancestor = components.joined(separator: "/")
+                if files.contains(ancestor) { conflicts.insert(ancestor) }
+            }
+        }
+        return conflicts.sorted()
+    }
+
+    /// Opens an owned dirfd to a real directory under root, rejecting any
+    /// symlink component via openat(O_NOFOLLOW | O_DIRECTORY).
+    static func openDirectoryChainNoFollow(root: String,
+                                           relativeDirectory: String,
+                                           createMissing: Bool = false) throws -> Int32 {
+        let canonicalRoot = canonicalContainerPath(root)
+        var rootStat = stat()
+        guard lstat(canonicalRoot, &rootStat) == 0,
+              (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw Error.symlinkRejected(canonicalRoot)
+        }
+        let rootFD = open(canonicalRoot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else { throw Error.symlinkRejected(canonicalRoot) }
+        defer { close(rootFD) }
+        var currentFD = openat(rootFD, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard currentFD >= 0 else { throw Error.operationFailed("openat(.): \(errno)") }
+        var transferOwnership = false
+        defer { if !transferOwnership { close(currentFD) } }
+        guard let normalized = normalizeRelativePath(relativeDirectory, allowEmpty: true) else {
+            throw Error.invalidRelativePath(relativeDirectory)
+        }
+        if normalized.isEmpty {
+            transferOwnership = true
+            return currentFD
+        }
+        for component in normalized.split(separator: "/").map(String.init) {
+            var next = openat(currentFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if next < 0 && errno == ENOENT && createMissing {
+                _ = mkdirat(currentFD, component, 0o755)
+                next = openat(currentFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            guard next >= 0 else {
+                let err = errno
+                if err == ELOOP || err == ENOTDIR {
+                    throw Error.symlinkRejected("\(canonicalRoot)/\(normalized)")
+                }
+                throw Error.operationFailed("openat(\(component)): errno \(err)")
+            }
+            close(currentFD)
+            currentFD = next
+        }
+        transferOwnership = true
+        return currentFD
+    }
+
+    static func writeFileNoFollow(targetRoot: String, relativePath: String, data: Data) throws {
+        guard let normalized = normalizeRelativePath(relativePath) else {
+            throw Error.invalidRelativePath(relativePath)
+        }
+        let parentRel = (normalized as NSString).deletingLastPathComponent
+        let name = (normalized as NSString).lastPathComponent
+        let parentFD = try openDirectoryChainNoFollow(root: targetRoot, relativeDirectory: parentRel)
+        defer { close(parentFD) }
+        let fd = openat(parentFD, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else {
+            throw Error.symlinkRejected(relativePath)
+        }
+        defer { close(fd) }
+        try data.withUnsafeBytes { raw in
+            var offset = 0
+            while offset < raw.count {
+                let written = write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw Error.operationFailed("write errno \(errno)")
+                }
+                offset += written
+            }
+        }
+    }
+
+    static func removeFileNoFollow(targetRoot: String, relativePath: String) throws {
+        guard let normalized = normalizeRelativePath(relativePath) else {
+            throw Error.invalidRelativePath(relativePath)
+        }
+        let parentRel = (normalized as NSString).deletingLastPathComponent
+        let name = (normalized as NSString).lastPathComponent
+        let parentFD = try openDirectoryChainNoFollow(root: targetRoot, relativeDirectory: parentRel)
+        defer { close(parentFD) }
+        var st = stat()
+        guard fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw Error.fileMissing(relativePath)
+        }
+        guard (st.st_mode & S_IFMT) != S_IFLNK else {
+            throw Error.symlinkRejected(relativePath)
+        }
+        let fullPath = canonicalContainerPath(targetRoot) + "/" + normalized
+        guard let rootReal = realPathString(canonicalContainerPath(targetRoot)),
+              let itemReal = realPathString(fullPath),
+              itemReal.hasPrefix(rootReal + "/") else {
+            throw Error.outsideRoot(relativePath)
+        }
+        let isDir = (st.st_mode & S_IFMT) == S_IFDIR
+        guard unlinkat(parentFD, name, isDir ? AT_REMOVEDIR : 0) == 0 else {
+            throw Error.operationFailed("unlinkat errno \(errno)")
+        }
+    }
+
+    private static func realPathString(_ path: String) -> String? {
+        guard let ptr = realpath(path, nil) else { return nil }
+        defer { free(ptr) }
+        return String(cString: ptr)
     }
 }

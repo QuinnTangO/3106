@@ -1,4 +1,8 @@
 import Foundation
+import Darwin
+#if canImport(ObjectiveC)
+import ObjectiveC
+#endif
 
 /// Data model for the dual-app folder migration engine (design inspired by
 /// WCMigrate/XChatTransfer; independent implementation, zero copied code).
@@ -53,6 +57,8 @@ struct MigrationFileRecord: Codable, Hashable {
     var modifiedAt: Date
     /// Files only; computed during copy and re-verified on resume.
     var sha256: String?
+    /// POSIX permission bits captured with lstat (preserved on landing).
+    var mode: UInt32? = nil
 }
 
 /// Full plan produced by the engine's prepare phase. Persisted ONCE as
@@ -72,14 +78,20 @@ struct MigrationPlan: Codable, Hashable {
     /// Whether prepare snapped a .3106save archive of the target first.
     var preSnapshotTarget: Bool
     var createdAt: Date
+    var immutableSourceCount: Int? = nil
+    var preflightNotes: [String]? = nil
 
     var summary: MigrationPlanSummary {
-        MigrationPlanSummary(
+        let sourceRoot = MigrationPathMath.rootIdentity(sourceContainerPath)
+        let targetRoot = MigrationPathMath.rootIdentity(targetContainerPath)
+        return MigrationPlanSummary(
             id: id, sourceBundleID: sourceBundleID, targetBundleID: targetBundleID,
             sourceContainerPath: sourceContainerPath, targetContainerPath: targetContainerPath,
             mode: mode, mappings: mappings, totalBytes: totalBytes,
             preSnapshotTarget: preSnapshotTarget, createdAt: createdAt,
-            fileCount: files.count
+            fileCount: files.count,
+            sourceRootInode: sourceRoot?.inode, targetRootInode: targetRoot?.inode,
+            sourceRootDevice: sourceRoot?.device, targetRootDevice: targetRoot?.device
         )
     }
 }
@@ -97,6 +109,10 @@ struct MigrationPlanSummary: Codable, Hashable {
     var preSnapshotTarget: Bool
     var createdAt: Date
     var fileCount: Int
+    var sourceRootInode: UInt64? = nil
+    var targetRootInode: UInt64? = nil
+    var sourceRootDevice: UInt64? = nil
+    var targetRootDevice: UInt64? = nil
 }
 
 struct MigrationReceipt: Codable, Hashable, Identifiable {
@@ -125,6 +141,21 @@ struct MigrationReceipt: Codable, Hashable, Identifiable {
     var resumable: Bool
     var updatedAt: Date
     var failureReason: String?
+    /// Bytes actually committed; used to distinguish unstarted vs partial runs.
+    var appliedBytes: Int64? = nil
+    /// Detailed pre-swap identity journal for safe crash resolution.
+    var pendingExchangeDetail: MigrationPendingExchange? = nil
+    /// Non-fatal safety notices (e.g. skipped target-side symlinks).
+    var safetyWarnings: [String]? = nil
+}
+
+struct MigrationPendingExchange: Codable, Hashable {
+    var sourcePath: String
+    var targetPath: String
+    var targetRelativePath: String
+    var sourceInode: UInt64
+    var targetInode: UInt64
+    var device: UInt64
 }
 
 /// Resume-time verdict after validating a stored receipt against the live
@@ -136,6 +167,7 @@ enum ResumeVerdict: Equatable {
     case alreadyCompleted
     case targetChanged(path: String)
     case exchangeNeedsManualCheck
+    case containerChangedNeedsRollback(side: String)
 }
 
 /// Pure container-relative path math shared by the engine, resume
@@ -143,27 +175,92 @@ enum ResumeVerdict: Equatable {
 /// container; empty root = the container root itself.
 enum MigrationPathMath {
 
-    /// Maps a source-relative path onto the target mapping root.
+    /// Canonical relative path key: rejects absolute paths, NUL and `..`,
+    /// folds repeated `/` and drops `.` components and trailing slashes.
+    static func normalizeRelativePath(_ raw: String, allowEmpty: Bool = false) -> String? {
+        guard !raw.contains("\0"), !raw.hasPrefix("/") else { return nil }
+        var parts: [String] = []
+        for component in raw.split(separator: "/", omittingEmptySubsequences: true).map(String.init) {
+            if component == ".." { return nil }
+            if component == "." || component.isEmpty { continue }
+            parts.append(component)
+        }
+        if parts.isEmpty { return allowEmpty ? "" : nil }
+        return parts.joined(separator: "/")
+    }
+
+    /// Canonical container path string (/var -> /private/var, no trailing slash).
+    static func canonicalContainerPath(_ raw: String) -> String {
+        var path = (raw as NSString).standardizingPath
+        if path == "/var" || path.hasPrefix("/var/") { path = "/private" + path }
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        return path
+    }
+
+    static func rootIdentity(_ path: String) -> (inode: UInt64, device: UInt64)? {
+        var st = stat()
+        let canonical = canonicalContainerPath(path)
+        guard lstat(canonical, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        return (UInt64(st.st_ino), UInt64(st.st_dev))
+    }
+
+    /// Maps a source-relative path onto the target mapping root (normalized).
     static func remap(_ relative: String, from sourceRoot: String, to targetRoot: String) -> String {
-        guard !sourceRoot.isEmpty else {
-            return targetRoot.isEmpty ? relative : targetRoot + "/" + relative
+        let rel = normalizeRelativePath(relative, allowEmpty: true) ?? relative
+        let src = normalizeRelativePath(sourceRoot, allowEmpty: true) ?? sourceRoot
+        let dst = normalizeRelativePath(targetRoot, allowEmpty: true) ?? targetRoot
+        guard !src.isEmpty else {
+            if dst.isEmpty { return rel }
+            return rel.isEmpty ? dst : dst + "/" + rel
         }
-        guard relative.hasPrefix(sourceRoot + "/") || relative == sourceRoot else {
-            return relative
-        }
-        let remainder = String(relative.dropFirst(sourceRoot.count))
+        guard rel == src || rel.hasPrefix(src + "/") else { return rel }
+        let remainder = String(rel.dropFirst(src.count))
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if targetRoot.isEmpty { return remainder }
-        return remainder.isEmpty ? targetRoot : targetRoot + "/" + remainder
+        if dst.isEmpty { return remainder }
+        return remainder.isEmpty ? dst : dst + "/" + remainder
     }
 
     /// Longest-prefix mapping selection so overlapping mappings resolve
     /// correctly. Returns nil when nothing matches.
     static func mapping(for relativePath: String, in mappings: [MigrationMapping]) -> MigrationMapping? {
-        mappings
-            .filter { relativePath == $0.sourceRelativePath ||
-                      relativePath.hasPrefix($0.sourceRelativePath + "/") }
-            .max { $0.sourceRelativePath.count < $1.sourceRelativePath.count }
+        let normalized = normalizeRelativePath(relativePath, allowEmpty: true) ?? relativePath
+        return mappings
+            .filter {
+                let root = normalizeRelativePath($0.sourceRelativePath, allowEmpty: true) ?? $0.sourceRelativePath
+                return root.isEmpty || normalized == root || normalized.hasPrefix(root + "/")
+            }
+            .max { ($0.sourceRelativePath.count) < ($1.sourceRelativePath.count) }
+    }
+
+    /// Mapping-level and expanded-entry target collision checks.
+    static func targetMappingCollisions(mappings: [MigrationMapping]) -> [String] {
+        let entries = mappings.map { (relativePath: $0.targetRelativePath, isDirectory: true) }
+        return targetEntryCollisions(entries)
+    }
+
+    static func targetEntryCollisions(_ entries: [(relativePath: String, isDirectory: Bool)]) -> [String] {
+        var seen = Set<String>()
+        var files = Set<String>()
+        var allPaths = Set<String>()
+        var conflicts = Set<String>()
+        for entry in entries {
+            guard let normalized = normalizeRelativePath(entry.relativePath) else {
+                conflicts.insert(entry.relativePath)
+                continue
+            }
+            if !seen.insert(normalized).inserted { conflicts.insert(normalized) }
+            allPaths.insert(normalized)
+            if !entry.isDirectory { files.insert(normalized) }
+        }
+        for path in allPaths {
+            var parts = path.split(separator: "/").map(String.init)
+            while parts.count > 1 {
+                parts.removeLast()
+                let ancestor = parts.joined(separator: "/")
+                if files.contains(ancestor) { conflicts.insert(ancestor) }
+            }
+        }
+        return conflicts.sorted()
     }
 
     /// Projects an absolute TARGET-side path back into the source tree's
@@ -193,6 +290,61 @@ enum EngineError: Error, Equatable {
     case destinationChanged(String)
     case exchangeUnsupported(String)
     case cancelled
+    case invalidRelativePath(String)
+    case targetSymlinkRejected(String)
+    case targetCollision([String])
+    case runningApps([String])
+    case immutableFiles([String])
+    case tooManyEntries(Int)
+    case containerChanged(String)
+}
+
+/// Process-running probe backed by FrontBoard's FBSSystemService
+/// `pidForApplication:` (same mechanism WQManager uses). Returns `.unknown`
+/// when FrontBoard does not expose a pid answer — never claims not-running.
+enum MigrationAppRunGuard {
+    enum RunState: Equatable {
+        case running(Int32)
+        case notRunning
+        case unknown
+    }
+
+    nonisolated(unsafe) static var probeOverrideForTesting: ((String) -> RunState)?
+
+    static func state(bundleID: String) -> RunState {
+        if let probe = probeOverrideForTesting { return probe(bundleID) }
+        #if canImport(ObjectiveC)
+        guard let cls: AnyClass = NSClassFromString("FBSSystemService") else { return .unknown }
+        let sharedSel = sel_registerName("sharedService")
+        guard let meta = object_getClass(cls),
+              class_respondsToSelector(meta, sharedSel) else { return .unknown }
+        let sharedIMP = class_getMethodImplementation(meta, sharedSel)
+        typealias SharedFn = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>
+        let sharedFn = unsafeBitCast(sharedIMP, to: SharedFn.self)
+        let service = sharedFn(cls, sharedSel).takeUnretainedValue()
+
+        let pidSel = sel_registerName("pidForApplication:")
+        guard let serviceClass = object_getClass(service),
+              class_respondsToSelector(serviceClass, pidSel) else { return .unknown }
+        let pidIMP = class_getMethodImplementation(serviceClass, pidSel)
+        typealias PidFn = @convention(c) (AnyObject, Selector, NSString) -> Int32
+        let pidFn = unsafeBitCast(pidIMP, to: PidFn.self)
+        let pid = pidFn(service, pidSel, bundleID as NSString)
+        return pid > 0 ? .running(pid) : .notRunning
+        #else
+        return .unknown
+        #endif
+    }
+
+    static func runningBundleIDs(_ bundleIDs: [String]) -> [String] {
+        bundleIDs.filter { if case .running = state(bundleID: $0) { return true } else { return false } }
+    }
+
+    static func logUnknownProbeOnce(bundleID: String) {
+        if case .unknown = state(bundleID: bundleID) {
+            log("migration: process-running state unknown for \(bundleID); UI quit-app confirmation still required")
+        }
+    }
 }
 
 /// WeChat recognition for picker convenience. Bundle-string heuristic only —

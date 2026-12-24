@@ -78,6 +78,9 @@ struct GestaltCardsView: View {
             Button(language.text("gestalt.cards.restore_run"), role: .destructive) {
                 restoreFactory()
             }
+            Button(language.text("gestalt.identity.restore_physical")) {
+                restorePhysicalIdentity()
+            }
         }
         .confirmationDialog(
             language.text("gestalt.cards.discard_confirm"),
@@ -844,6 +847,28 @@ struct GestaltCardsView: View {
     private enum PreserveOnlyAction {
         case restoreOriginal
         case removeKey
+    }
+
+    private func restorePhysicalIdentity() {
+        isApplying = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try MobileGestaltService.restorePhysicalHardwareIdentity()
+                DispatchQueue.main.async {
+                    isApplying = false
+                    staged.removeAll()
+                    reload(force: true)
+                    SoundEffects.play(.success)
+                    activeAlert = .message(language.text("gestalt.identity.restored"))
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    isApplying = false
+                    SoundEffects.play(.failure)
+                    activeAlert = .message(language.errorText(error))
+                }
+            }
+        }
     }
 
     private func restoreFactory() {

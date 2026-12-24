@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 @_silgen_name("wallpaper_zip_extract_entry")
 private func browserZIPExtractEntry(
@@ -39,11 +40,19 @@ enum ZIPArchiveExtractor {
     private static let centralHeaderSignature: UInt32 = 0x0201_4b50
     private static let endSignature: UInt32 = 0x0605_4b50
     private static let diskReserveBytes: Int64 = 64 * 1_024 * 1_024
+    private static let maximumEntryCount = 50_000
+    private static let maximumPathDepth = 128
+    private static let maximumRelativePathBytes = 1024
+    private static let maximumSingleExpandedBytes: UInt64 = 4 * 1_024 * 1_024 * 1_024
+    private static let maximumTotalExpandedBytes: UInt64 = 4 * 1_024 * 1_024 * 1_024
+    private static let maximumCompressionRatio: UInt64 = 200
+    private static let compressionRatioMinimumBytes: UInt64 = 50 * 1_024 * 1_024
 
     static func extract(
         archiveURL: URL,
         into directoryURL: URL,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        token: CancellationToken? = nil
     ) throws -> ZIPArchiveExtractionResult {
         let archive = archiveURL.standardizedFileURL
         let destinationDirectory = directoryURL.standardizedFileURL
@@ -69,9 +78,12 @@ enum ZIPArchiveExtractor {
         defer { try? handle.close() }
         let entries = try readEntries(handle: handle, archiveSize: UInt64(archiveSizeValue))
         var expandedBytes: UInt64 = 0
+        guard entries.count <= maximumEntryCount else {
+            throw ZIPArchiveExtractorError.invalidArchive
+        }
         for entry in entries {
             let (sum, overflow) = expandedBytes.addingReportingOverflow(entry.uncompressedSize)
-            guard !overflow, sum <= UInt64(Int64.max) else {
+            guard !overflow, sum <= UInt64(Int64.max), sum <= maximumTotalExpandedBytes else {
                 throw ZIPArchiveExtractorError.invalidArchive
             }
             expandedBytes = sum
@@ -87,14 +99,21 @@ enum ZIPArchiveExtractor {
             fileManager: fileManager
         )
         let staging = destinationDirectory.appendingPathComponent(
-            ".3106-unzip-\(UUID().uuidString)",
+            ".import-staging-\(UUID().uuidString)",
             isDirectory: true
         )
         defer { try? fileManager.removeItem(at: staging) }
 
         do {
             try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
+            try? fileManager.setAttributes(
+                [.posixPermissions: NSNumber(value: 0o700)],
+                ofItemAtPath: staging.path
+            )
             for entry in entries {
+                guard token?.isCancelled != true else {
+                    throw ZIPArchiveExtractorError.extractionFailed
+                }
                 let target = try destinationURL(
                     components: entry.components,
                     root: staging,
@@ -125,7 +144,29 @@ enum ZIPArchiveExtractor {
                     throw ZIPArchiveExtractorError.extractionFailed
                 }
             }
-            try fileManager.moveItem(at: staging, to: destination)
+            guard token?.isCancelled != true, !lstatExists(destination.path) else {
+                throw ZIPArchiveExtractorError.extractionFailed
+            }
+            // Atomic publish into the sibling destination name — never merge
+            // half-extracted contents into an existing directory.
+            let publishResult = staging.path.withCString { src in
+                destination.path.withCString { dst in
+                    renamex_np(src, dst, UInt32(RENAME_EXCL))
+                }
+            }
+            if publishResult != 0 {
+                guard errno == ENOTSUP || errno == EINVAL else {
+                    throw ZIPArchiveExtractorError.extractionFailed
+                }
+                guard !lstatExists(destination.path),
+                      rename(staging.path, destination.path) == 0 else {
+                    throw ZIPArchiveExtractorError.extractionFailed
+                }
+            }
+            try? fileManager.setAttributes(
+                [.posixPermissions: NSNumber(value: 0o755)],
+                ofItemAtPath: destination.path
+            )
             return ZIPArchiveExtractionResult(
                 destinationURL: destination,
                 fileCount: entries.filter { !$0.isDirectory }.count,
@@ -145,26 +186,26 @@ enum ZIPArchiveExtractor {
         let tailSize = min(archiveSize, 65_557)
         let tailOffset = archiveSize - tailSize
         let tail = try read(handle: handle, offset: tailOffset, count: Int(tailSize))
-        guard let relativeEndOffset = lastSignature(endSignature, in: tail),
-              relativeEndOffset + 22 <= tail.count else {
+        var consistent: [(offset: Int, entryCount: UInt16, centralSize: UInt32, centralOffset: UInt32)] = []
+        if tail.count >= 22 {
+            for index in 0...(tail.count - 22) where u32(tail, index) == endSignature {
+                if let candidate = validatedEOCDCandidate(
+                    tail: tail,
+                    relativeOffset: index,
+                    archiveSize: archiveSize,
+                    handle: handle
+                ) {
+                    consistent.append(candidate)
+                }
+            }
+        }
+        guard consistent.count == 1, let chosen = consistent.first else {
             throw ZIPArchiveExtractorError.invalidArchive
         }
-        let endOffset = tailOffset + UInt64(relativeEndOffset)
-        let diskNumber = u16(tail, relativeEndOffset + 4)
-        let centralDisk = u16(tail, relativeEndOffset + 6)
-        let diskEntries = u16(tail, relativeEndOffset + 8)
-        let entryCount = u16(tail, relativeEndOffset + 10)
-        let centralSize = u32(tail, relativeEndOffset + 12)
-        let centralOffset = u32(tail, relativeEndOffset + 16)
-        let commentLength = Int(u16(tail, relativeEndOffset + 20))
-        guard diskNumber == 0,
-              centralDisk == 0,
-              diskEntries == entryCount,
-              entryCount != 0xffff,
-              centralSize != 0xffff_ffff,
-              centralOffset != 0xffff_ffff,
-              relativeEndOffset + 22 + commentLength == tail.count,
-              UInt64(centralOffset) + UInt64(centralSize) == endOffset else {
+        let entryCount = chosen.entryCount
+        let centralSize = chosen.centralSize
+        let centralOffset = chosen.centralOffset
+        guard Int(entryCount) <= maximumEntryCount else {
             throw ZIPArchiveExtractorError.invalidArchive
         }
 
@@ -189,7 +230,13 @@ enum ZIPArchiveExtractor {
             let externalAttributes = u32(header, 38)
             let localOffset = u32(header, 42)
             let variableCount = nameLength + extraLength + itemCommentLength
-            guard nameLength > 0,
+            let ratioSuspect = UInt64(uncompressedSize) > compressionRatioMinimumBytes
+                && (compressedSize == 0
+                    || UInt64(uncompressedSize) / UInt64(compressedSize) > maximumCompressionRatio)
+            guard !ratioSuspect,
+                  UInt64(uncompressedSize) <= maximumSingleExpandedBytes,
+                  nameLength > 0,
+                  nameLength <= maximumRelativePathBytes,
                   cursor + 46 + UInt64(variableCount) <= centralEnd,
                   flags & 0x0001 == 0,
                   method == 0 || method == 8,
@@ -268,6 +315,7 @@ enum ZIPArchiveExtractor {
               !rawName.hasPrefix("/"),
               !rawName.contains("\\"),
               !rawName.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              rawName.utf8.count <= maximumRelativePathBytes,
               rawName.utf8.count <= PatchPackageLimits.maximumPathBytes else {
             throw ZIPArchiveExtractorError.invalidArchive
         }
@@ -277,6 +325,7 @@ enum ZIPArchiveExtractor {
         ).map(String.init)
         if isDirectory, components.last == "" { components.removeLast() }
         guard !components.isEmpty,
+              components.count <= maximumPathDepth,
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
             throw ZIPArchiveExtractorError.invalidArchive
         }
@@ -331,12 +380,45 @@ enum ZIPArchiveExtractor {
         return data
     }
 
-    private static func lastSignature(_ signature: UInt32, in data: Data) -> Int? {
-        guard data.count >= 4 else { return nil }
-        for offset in stride(from: data.count - 4, through: 0, by: -1) {
-            if u32(data, offset) == signature { return offset }
+    private static func lstatExists(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0
+    }
+
+    private static func validatedEOCDCandidate(
+        tail: Data,
+        relativeOffset: Int,
+        archiveSize: UInt64,
+        handle: FileHandle
+    ) -> (offset: Int, entryCount: UInt16, centralSize: UInt32, centralOffset: UInt32)? {
+        guard relativeOffset >= 0, relativeOffset + 22 <= tail.count else { return nil }
+        let end = tail.subdata(in: relativeOffset..<(relativeOffset + 22))
+        let diskNumber = u16(end, 4)
+        let centralDisk = u16(end, 6)
+        let diskEntries = u16(end, 8)
+        let entryCount = u16(end, 10)
+        let centralSize = u32(end, 12)
+        let centralOffset = u32(end, 16)
+        let commentLength = u16(end, 20)
+        let endOffset = archiveSize - UInt64(tail.count) + UInt64(relativeOffset)
+        guard diskNumber == 0,
+              centralDisk == 0,
+              diskEntries == entryCount,
+              entryCount != 0xffff,
+              centralSize != 0xffff_ffff,
+              centralOffset != 0xffff_ffff,
+              relativeOffset + 22 + Int(commentLength) == tail.count,
+              UInt64(centralOffset) + UInt64(centralSize) == endOffset else {
+            return nil
         }
-        return nil
+        if entryCount == 0 {
+            guard centralSize == 0 else { return nil }
+        } else {
+            guard UInt32(entryCount) <= centralSize / 46,
+                  let firstCD = try? read(handle: handle, offset: UInt64(centralOffset), count: 4),
+                  u32(firstCD, 0) == centralHeaderSignature else { return nil }
+        }
+        return (relativeOffset, entryCount, centralSize, centralOffset)
     }
 
     private static func u16(_ data: Data, _ offset: Int) -> UInt16 {

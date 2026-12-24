@@ -50,6 +50,8 @@ enum FileReplacementError: Error, Equatable, LocalizedError {
     case symbolicLinkUnsupported
     case sourceTooLarge
     case replacementFailed
+    case readOnlyDenied
+    case protectedPath
 
     var errorDescription: String? {
         switch self {
@@ -61,6 +63,8 @@ enum FileReplacementError: Error, Equatable, LocalizedError {
         case .symbolicLinkUnsupported: return "Symbolic links are not supported."
         case .sourceTooLarge: return "The selected file is too large."
         case .replacementFailed: return "The file could not be replaced safely."
+        case .readOnlyDenied: return "browser.error_read_only"
+        case .protectedPath: return "browser.error_protected_path"
         }
     }
 }
@@ -76,8 +80,16 @@ enum FileReplacementService {
     static func replace(
         target targetURL: URL,
         with sourceURL: URL,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        readOnly: Bool = false
     ) throws -> FileReplacementResult {
+        guard !readOnly else { throw FileReplacementError.readOnlyDenied }
+        let rawPath = targetURL.path
+        let canonical = FileEditSafetyPolicy.canonicalizedPath(rawPath)
+        if FileEditSafetyPolicy.blockedReason(for: rawPath) != nil
+            || FileEditSafetyPolicy.blockedReason(for: canonical) != nil {
+            throw FileReplacementError.protectedPath
+        }
         let targetValues = try values(
             for: targetURL,
             missingError: .targetMissing,
@@ -151,6 +163,11 @@ enum FileReplacementService {
         guard currentValues.isSymbolicLink != true,
               currentValues.isDirectory != true else {
             throw FileReplacementError.symbolicLinkUnsupported
+        }
+        var targetStat = stat()
+        if lstat(targetURL.path, &targetStat) == 0 {
+            // Preserve owner/group on the staged inode before atomic rename.
+            chown(stagingURL.path, targetStat.st_uid, targetStat.st_gid)
         }
         guard rename(stagingURL.path, targetURL.path) == 0 else {
             throw FileReplacementError.replacementFailed

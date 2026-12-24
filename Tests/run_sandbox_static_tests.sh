@@ -14,11 +14,17 @@ if grep -q 'return -254' "$SRC/exploit/worse_query.m"; then
   fail "-254 hard gate returned from grant again (T-003 regression)"
 fi
 
-# T-004: flags candidate table keeps at least 3 entries.
+# T-004 (tightened 09-00 D-02): flags candidate table keeps at least 2 known-good
+# non-zero entries, and never regains blind bit-flips or the 0 flags fallback.
 CANDIDATES=$(grep -c '0x[0-9A-Fa-f]\{16\}ULL,' "$SRC/exploit/worse_query.m" || true)
-if [ "$CANDIDATES" -lt 3 ]; then
-  fail "flags candidate table shrank below 3 entries (T-004 regression)"
+if [ "$CANDIDATES" -lt 2 ]; then
+  fail "flags candidate table shrank below 2 known-good entries (T-004 regression)"
 fi
+for blind in '0x0000004000000000ULL' '0x0000001000000000ULL' '0x0000000000000000ULL'; do
+  if grep -q "$blind" "$SRC/exploit/worse_query.m"; then
+    fail "blind/zero flags candidate returned: $blind (09-00 D-02)"
+  fi
+done
 
 # T-004: the learned-preference key carries the OS-major suffix; the legacy
 # un-versioned string constant must not come back.
@@ -91,5 +97,105 @@ grep -q 'MGImageReader.m in Sources' "$ROOT/ThreeOneOSSix.xcodeproj/project.pbxp
   || fail "MGImageReader.m not in the build (T-012 regression)"
 grep -q 'MGCacheLayout.swift in Sources' "$ROOT/ThreeOneOSSix.xcodeproj/project.pbxproj" \
   || fail "MGCacheLayout.swift not in the build (T-012 regression)"
+
+# spec 08-00-hotd0g-backend: the hotd0g shim must stay registered in the
+# build and reachable from the bridging header; the .hotd0g backend must be
+# wired into SandboxAccess and KernelExploit.
+test -f "$SRC/exploit/hotd0g/Hotd0gShim.m" || fail "Hotd0gShim.m missing (hotd0g regression)"
+test -f "$SRC/exploit/hotd0g/Hotd0gShim.h" || fail "Hotd0gShim.h missing (hotd0g regression)"
+grep -q 'Hotd0gShim.m in Sources' "$ROOT/ThreeOneOSSix.xcodeproj/project.pbxproj" \
+  || fail "Hotd0gShim.m not in the build (hotd0g regression)"
+grep -q 'Hotd0gAccess.swift in Sources' "$ROOT/ThreeOneOSSix.xcodeproj/project.pbxproj" \
+  || fail "Hotd0gAccess.swift not in the build (hotd0g regression)"
+grep -q 'exploit/hotd0g/Hotd0gShim.h' "$SRC/ThreeOneOSSix-Bridging-Header.h" \
+  || fail "Hotd0gShim.h missing from bridging header (hotd0g regression)"
+grep -q 'case hotd0g' "$SRC/helpers/SandboxAccess.swift" \
+  || fail ".hotd0g backend missing from SandboxAccess (hotd0g regression)"
+grep -q 'Hotd0gAccess.probe()' "$SRC/helpers/SandboxAccess.swift" \
+  || fail ".hotd0g probe not wired (hotd0g regression)"
+grep -q 'case .hotd0g' "$SRC/helpers/KernelExploit.swift" \
+  || fail ".hotd0g branch missing from KernelExploit (hotd0g regression)"
+
+# spec 09-00 D-01/D-02 hardening guardrails: hotd0g real handle lifecycle,
+# worse_query non-destructive cache lifecycle, and fail-closed withGrant.
+grep -q 'void hd_release_extension_handle(int64_t handle);' "$SRC/exploit/hotd0g/Hotd0gShim.h" \
+  || fail "hd_release_extension_handle missing from Hotd0gShim.h"
+grep -q 'void hd_reset_connection(void);' "$SRC/exploit/hotd0g/Hotd0gShim.h" \
+  || fail "hd_reset_connection missing from Hotd0gShim.h"
+grep -q 'int hd_connection_state(void);' "$SRC/exploit/hotd0g/Hotd0gShim.h" \
+  || fail "hd_connection_state missing from Hotd0gShim.h"
+grep -q 'hd_release_extension_handle' "$SRC/helpers/Hotd0gAccess.swift" \
+  || fail "Hotd0gAccess never releases shim handles"
+if grep -q 'handle > 0' "$SRC/exploit/hotd0g/Hotd0gShim.m" "$SRC/helpers/Hotd0gAccess.swift"; then
+  fail "handle > 0 rejects valid consume handle 0"
+fi
+if grep -q 'syntheticBase\|0x4844_0000\|_ = unlinkat' "$SRC/helpers/Hotd0gAccess.swift"; then
+  fail "synthetic hotd0g handles or ignored unlinkat probe are back"
+fi
+grep -q 'UUID().uuidString' "$SRC/helpers/Hotd0gAccess.swift" \
+  || fail "write probe name must use UUID"
+grep -q 'evaluateWriteProbe' "$SRC/helpers/Hotd0gAccess.swift" \
+  || fail "pure write probe verdict missing"
+grep -q 'canonicalPrivatePath' "$SRC/helpers/Hotd0gAccess.swift" \
+  || fail "canonical path policy missing from Hotd0gAccess"
+grep -q 'releaseAllTracked' "$SRC/helpers/Hotd0gAccess.swift" \
+  || fail "releaseAllTracked missing from Hotd0gAccess"
+grep -q 'urlMatches' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "photos traversal lost urlMatches check"
+grep -q 'libraryRoot' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "photos route missing Library root support"
+grep -q 'BMStripSandboxExtensionKeys' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "0xf080/0xf081 bookmark strip helper missing"
+grep -q 'hd_reset_connection()' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "shim does not reset connection on timeout"
+
+grep -q 'return -12;' "$SRC/exploit/worse_query.m" \
+  || fail "worse_query -12 lock-busy code missing"
+grep -q 'return -13;' "$SRC/exploit/worse_query.m" \
+  || fail "worse_query -13 dedicated swap-recovery-failed code missing"
+grep -q 'LOCK_EX | LOCK_NB' "$SRC/exploit/worse_query.m" \
+  || fail "worse_query lock must be non-blocking"
+if grep -q 'flock(lockfd, LOCK_EX)' "$SRC/exploit/worse_query.m"; then
+  fail "blocking flock(LOCK_EX) without LOCK_NB returned"
+fi
+grep -q 'longLongValue' "$SRC/exploit/worse_query.m" \
+  || fail "marker Device lost longLongValue width"
+grep -q 'WQSymlinkTargetMatches' "$SRC/exploit/worse_query.m" \
+  || fail "NFD-safe symlink target comparison missing"
+grep -q 'WQGroupRootFromTokenPath\|WQResolvedGroupRoot' "$SRC/exploit/worse_query.m" \
+  || fail "LiveContainer-aware group root helper missing"
+if grep -q 'removeItemAtPath' "$SRC/exploit/worse_query.m"; then
+  fail "destructive removeItemAtPath in worse_query.m"
+fi
+
+python3 - "$SRC" <<'PY' || fail "worse_query non-destructive / hotd0g connection invariants failed"
+import re, sys
+src = sys.argv[1]
+wq = open(src + "/exploit/worse_query.m").read()
+sh = open(src + "/exploit/hotd0g/Hotd0gShim.m").read()
+sa = open(src + "/helpers/SandboxAccess.swift").read()
+
+def body(s, start):
+    i = s.index(start)
+    m = re.search(r"^\}", s[i:], re.M)
+    return s[i:i+m.end()]
+
+def strip_comments(code):
+    return "\n".join(line.split("//")[0] for line in code.splitlines())
+
+begin_code = strip_comments(body(wq, "static BOOL WQCacheSwapBegin"))
+recover_code = strip_comments(body(wq, "BOOL worse_query_recover(void)"))
+grant_code = strip_comments(body(wq, "int64_t worse_query_grant_ex"))
+assert "WQCacheSwapReset" not in begin_code, "Begin auto-resets access cache"
+assert "worse_query_reset_access_cache" not in recover_code, "recover auto-resets access cache"
+assert "recoveryFailed" in grant_code and "WQReleaseToken(handle)" in grant_code, "Recover failure must release handle and fail"
+assert "hd_release_extension_handle(handle)" in sh, "shim does not release mismatched candidate handles"
+assert "getVoiceShortcutsWithCompletion" not in body(sh, "NSDictionary *hd_connect(void)"), "control probe still called in hd_connect"
+assert "hd_inode_sweep(1200000" not in sh, "grant path must not trigger 1.2M inode sweep"
+assert "handle == -5, repairAccessCacheIfNeeded()" in sa, "60s -5 repair throttle wiring missing"
+assert "for delay in [0.15, 0.3, 0.45] where handle == -12" in sa, "-12 lock-busy backoff missing"
+assert "case .hotd0g:" in sa and "guard handle >= 0" in sa, "hotd0g withGrant must guard handle >= 0"
+assert "_ = grant(path: directory)" not in sa, "withGrant still swallows grant result"
+PY
 
 echo "PASS: sandbox static guardrails"

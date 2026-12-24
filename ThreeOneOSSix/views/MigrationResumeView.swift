@@ -124,6 +124,10 @@ struct MigrationResumeView: View {
                 Image(systemName: "arrow.triangle.swap").foregroundStyle(.orange)
                 Text(language.text("migration.resume.verdict.moved"))
                     .font(.subheadline)
+            case .containerChangedNeedsRollback:
+                Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
+                Text(language.text("migration.resume.verdict.container_changed"))
+                    .font(.subheadline)
             case .appMissing(let side):
                 Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
                 Text(language.text("migration.resume.verdict.missing", side))
@@ -149,7 +153,8 @@ struct MigrationResumeView: View {
                 let resolvedTarget = ContainerStore.resolveAppContainerPath(bundleID: plan.targetBundleID)
                 return MigrationResumeService.validate(receipt, resolvedSource: resolvedSource,
                                                        resolvedTarget: resolvedTarget,
-                                                       depth: depth)
+                                                       depth: depth,
+                                                       allowPathRefresh: !MigrationResumeService.hasPartialWrites(receipt))
             } ?? MigrationResumeService.ValidationReport(verdict: .appMissing(side: receipt.plan.sourceBundleID),
                                                          mismatches: [], verifiedFiles: 0)
             DispatchQueue.main.async {

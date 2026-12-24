@@ -37,6 +37,43 @@ enum ExploitRetryPolicy {
     static func canStart(isRunning: Bool, isSuccess: Bool) -> Bool {
         !isRunning && !isSuccess
     }
+
+    /// Kernel chains additionally require a supported device and a clean
+    /// (non-dirty) kernel. After `g_kernel_corruption_started` fires, closing
+    /// sprayed sockets can panic the kernel, so a dirty run is never retried.
+    static func canStartKernelExploit(
+        isRunning: Bool,
+        isSuccess: Bool,
+        supported: Bool,
+        dirtyLockout: Bool
+    ) -> Bool {
+        !isRunning && !isSuccess && supported && !dirtyLockout
+    }
+
+    /// Pure dirty-kernel lockout check. Persisted across App relaunches with
+    /// `kern.boottime`: a reboot changes boottime and lifts the lock, whereas
+    /// merely force-quitting and relaunching the App leaves boottime unchanged.
+    static func shouldBlockRetryForDirtyKernel(
+        flag: Bool,
+        savedBootTime: TimeInterval,
+        currentBootTime: TimeInterval
+    ) -> Bool {
+        flag && savedBootTime > 0 &&
+            abs(savedBootTime - currentBootTime) < 1.0
+    }
+
+    /// Argument-order convenience overload for call sites that group boottimes first.
+    static func shouldBlockRetryForDirtyKernel(
+        savedBootTime: TimeInterval,
+        currentBootTime: TimeInterval,
+        flag: Bool
+    ) -> Bool {
+        shouldBlockRetryForDirtyKernel(
+            flag: flag,
+            savedBootTime: savedBootTime,
+            currentBootTime: currentBootTime
+        )
+    }
 }
 
 enum ExploitSupportPolicy {
@@ -52,7 +89,7 @@ enum ExploitSupportPolicy {
     /// shown to users cannot drift from the boundary enforced above.
     static let ios18KernelPatchedAt = "18.7.2"
     static let verifiedIOS26BadQueryRange = "26.0–26.6.1"
-    static let verifiedIOS26WorseQueryRange = "26.7–26.7.2"
+    static let verifiedIOS26WorseQueryRange = "26.7–26.7.3"
 
     /// Every 27.0–27.2 build is accepted unconditionally, so the range must
     /// stop at the minor version — writing "27.2.1" here would claim a patch
@@ -88,6 +125,86 @@ enum ExploitSupportPolicy {
         return false
     }
 
+    /// Exact public release `(major, minor, patch, build)` combinations whose
+    /// XNU layout matches the offsets selected in `offsets.m`. Beta, unlisted
+    /// or out-of-branch builds fail closed before `offsets_init` writes any
+    /// kernel memory. Kept in sync with `kAllowedKernelBuilds` in offsets.m.
+    private static let kernelBuildAllowlist: [String: Set<String>] = [
+        "17.0.0": ["21A329", "21A331"],
+        "17.0.1": ["21A340"],
+        "17.0.2": ["21A351"],
+        "17.0.3": ["21A360"],
+        "17.1.0": ["21B74"],
+        "17.1.1": ["21B91"],
+        "17.1.2": ["21B101"],
+        "17.2.0": ["21C62"],
+        "17.2.1": ["21C66"],
+        "17.3.0": ["21D50"],
+        "17.3.1": ["21D61"],
+        "17.4.0": ["21E219"],
+        "17.4.1": ["21E236", "21E237"],
+        "17.5.0": ["21F79"],
+        "17.5.1": ["21F90"],
+        "17.6.0": ["21G80"],
+        "17.6.1": ["21G93", "21G101"],
+        "17.7.0": ["21H16"],
+        "17.7.1": ["21H216"],
+        "17.7.2": ["21H221"],
+        "18.0.0": ["22A3354"],
+        "18.0.1": ["22A3370"],
+        "18.1.0": ["22B83"],
+        "18.1.1": ["22B91"],
+        "18.2.0": ["22C152", "22C154"],
+        "18.2.1": ["22C161"],
+        "18.3.0": ["22D63"],
+        "18.3.1": ["22D72"],
+        "18.3.2": ["22D82"],
+        "18.4.0": ["22E240"],
+        "18.4.1": ["22E252"],
+        "18.5.0": ["22F76"],
+        "18.6.0": ["22G86"],
+        "18.6.1": ["22G90"],
+        "18.6.2": ["22G100"],
+        "18.7.0": ["22H20"],
+        "18.7.1": ["22H31"]
+    ]
+
+    static func isKernelBuildAllowed(
+        build: String,
+        major: Int,
+        minor: Int,
+        patch: Int
+    ) -> Bool {
+        guard !build.isEmpty,
+              supportsKernelExploit(major: major, minor: minor, patch: patch) else {
+            return false
+        }
+        return kernelBuildAllowlist["\(major).\(minor).\(patch)"]?.contains(build) ?? false
+    }
+
+    /// Positive `hw.cpufamily` allowlist matching the SoC-specific branches in
+    /// `offsets.m` (A12–A18, M1–M4, and A10 on iOS 18 only). Unknown families
+    /// never fall back to the A12 baseline offsets.
+    static func isKernelSoCFamilyAllowed(_ cpufamily: UInt32, major: Int) -> Bool {
+        switch cpufamily {
+        case 0x07d34b9f, // CPUFAMILY_ARM_VORTEX_TEMPEST (A12)
+             0x462504d2, // CPUFAMILY_ARM_LIGHTNING_THUNDER (A13)
+             0x1b588bb3, // CPUFAMILY_ARM_FIRESTORM_ICESTORM (A14/M1)
+             0xda33d83d, // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15/M2)
+             0x8765edea, // CPUFAMILY_ARM_EVEREST_SAWTOOTH (A16)
+             0x2876f5b5, // CPUFAMILY_ARM_COLL (A17)
+             0x204526d0, // CPUFAMILY_ARM_TUPAI (A18)
+             0x75d4acb9, // CPUFAMILY_ARM_TAHITI (A18 Pro)
+             0xfa33415e, // CPUFAMILY_ARM_IBIZA (M3)
+             0x6f5129ac: // CPUFAMILY_ARM_DONAN (M4)
+            return major == 17 || major == 18
+        case 0x67ceee93: // CPUFAMILY_ARM_HURRICANE (A10; iOS 17 hangs)
+            return major == 18
+        default:
+            return false
+        }
+    }
+
     /// bad_query still works on the builds it was verified for; it is kept as
     /// the primary backend there because it also reaches System Data.
     static func supportsBadQuery(major: Int, minor: Int, patch: Int) -> Bool {
@@ -108,28 +225,114 @@ enum ExploitSupportPolicy {
         "24C5037i"   // iOS 27.3 beta 1 — operator-verified on hardware
     ]
 
-    /// worse_query targets iOS 26.0–26.7.2 and 27.0–27.2 unconditionally.
+    /// iOS 27.3 builds where the `hotd0g` sandbox backend is the verified
+    /// path. worse_query was patched in 27.3 beta 2 (24C5049d); 24C69 is the
+    /// 27.3 RC release build (ipsw.me, 2026-12-14). hotd0g covers iOS
+    /// 15.0–27.3 RC, but same as worse_query an unlisted build is refused —
+    /// only builds that were verified are allowed to claim support.
+    static let verifiedIOS27HotD0gRange = "27.3 RC"
+    static let verifiedIOS27HotD0gBuilds: [String] = [
+        "24C69"   // iOS 27.3 RC — hotd0g backend (issue #3)
+    ]
+
+    /// One-line label for the build-gated 27.3 row: beta 1 goes through
+    /// worse_query, RC through hotd0g. Shared by Settings and Onboarding so
+    /// the two hand-written copies cannot drift.
+    static var ios27BuildGatedDisplayValue: String {
+        "\(verifiedIOS27BuildGatedRange) · \(verifiedIOS27Builds.joined(separator: ", ")) / \(verifiedIOS27HotD0gRange) · \(verifiedIOS27HotD0gBuilds.joined(separator: ", "))"
+    }
+
+    /// hotd0g covers iOS 15.0–27.3 RC. In 3106 `supportsHotD0g` selects
+    /// 27.3.0 `24C` builds (excluding worse_query's verified 24C5037i) after
+    /// build syntax validation; hotd0g's own runtime open/write probe decides
+    /// real usability and fails closed. Empty builds always return false.
+    static func supportsHotD0g(major: Int, minor: Int, patch: Int, build: String = "") -> Bool {
+        guard major == 27, minor == 3, patch == 0 else { return false }
+        // Beta 1 (24C5037i) stays on its verified worse_query route.
+        guard !verifiedIOS27Builds.contains(build) else { return false }
+        return isValidHotD0g27BuildString(build)
+    }
+
+    /// Validates `24C` build syntax (24C + digits + optional letters, e.g.
+    /// 24C69, 24C5049d) before delegating to hotd0g's runtime open/write probe.
+    /// hotd0g performs no kernel corruption, so a runtime probe failure is a
+    /// safe refusal rather than a reason to pre-reject every 24C build.
+    static func isValidHotD0g27BuildString(_ build: String) -> Bool {
+        guard build.hasPrefix("24C"), build.count >= 4, build.count <= 12 else {
+            return false
+        }
+        let suffix = build.dropFirst(3)
+        guard let first = suffix.first, first.isASCII, first.isNumber else { return false }
+        return suffix.allSatisfy { $0.isASCII && ($0.isNumber || ($0.isLetter && $0.isLowercase)) }
+    }
+
+    /// Runtime fallback candidates (e.g. when worse_query refuses a path on
+    /// 26.0–27.2.1). Deliberately separate from `supportsHotD0g` so UI badges
+    /// and `verifiedIOS27HotD0gBuilds` keep their "verified support" meaning.
+    static func allowsHotD0gFallback(
+        major: Int,
+        minor: Int,
+        patch: Int,
+        build: String = ""
+    ) -> Bool {
+        if supportsHotD0g(major: major, minor: minor, patch: patch, build: build) {
+            return true
+        }
+        guard minor >= 0, patch >= 0 else { return false }
+        if major == 26 {
+            return (minor == 6 && patch >= 2 && build == "23G90") ||
+                (minor == 7 && patch <= 3)
+        }
+        if major == 27, minor <= 2 {
+            return true
+        }
+        return false
+    }
+
+    /// worse_query targets iOS 26.7.0–26.7.3 and 27.0–27.2 (plus verified 26.6.2).
     /// 27.3 is gated by `verifiedIOS27Builds` because the technique was
     /// patched mid-cycle.
     ///
+    /// Returns true for 27.3 test builds at or after beta 2 (`24C` train with
+    /// numeric suffix >= 5049), where upstream reports worse_query patched.
+    static func isWorseQueryPatchedBuild(_ build: String) -> Bool {
+        guard build.hasPrefix("24C") else { return false }
+        let digits = build.dropFirst(3).prefix(while: { $0.isASCII && $0.isNumber })
+        guard let number = Int(digits) else { return false }
+        return number >= 5049
+    }
+
     /// `build` defaults to an empty string on purpose: an empty build is not
-    /// in the whitelist, so any call site that forgets to pass one fails
+    /// in the 27.3 whitelist, so any call site that forgets to pass one fails
     /// closed on 27.3 instead of silently approving an unverified build.
     static func supportsWorseQuery(major: Int, minor: Int, patch: Int, build: String = "") -> Bool {
         guard minor >= 0, patch >= 0 else { return false }
         if major == 26 {
-            return minor == 7 && patch <= 2
+            if minor == 7 {
+                // 26.7.3 has upstream device confirmation (WQFiles #91, 23H131).
+                // 26.7.4+ remains unverified until evidence lands.
+                return patch <= 3
+            }
+            // 26.6.2 (23G90) has medium-confidence upstream evidence; exact
+            // build match plus the runtime grant probe keeps it fail-safe.
+            if minor == 6, patch == 2 {
+                return build == "23G90"
+            }
+            return false
         }
         if major == 27 {
             if minor <= 2 {
-                return true
+                // A 24C >=5049 build belongs to patched 27.3, never 27.0–27.2.
+                return !isWorseQueryPatchedBuild(build)
             }
             if minor == 3 {
                 // 27.3.0 only: beta 1 is a 27.3.0 build. Without the patch
                 // check, a hypothetical 27.3.1 that reused a whitelisted
                 // build string would slip through. Build numbers are unique
                 // in practice, but the boundary should not depend on that.
-                return patch == 0 && verifiedIOS27Builds.contains(build)
+                return patch == 0 &&
+                    verifiedIOS27Builds.contains(build) &&
+                    !isWorseQueryPatchedBuild(build)
             }
         }
         return false
@@ -171,6 +374,7 @@ enum ExploitSupportPolicy {
         }
         if supportsBadQuery(major: major, minor: minor, patch: patch) { return true }
         if supportsWorseQuery(major: major, minor: minor, patch: patch, build: build) { return true }
+        if supportsHotD0g(major: major, minor: minor, patch: patch, build: build) { return true }
         return false
     }
 }
@@ -216,11 +420,14 @@ enum RejectionReason {
                           arguments: [ExploitSupportPolicy.ios18KernelPatchedAt])
         }
 
-        // 27.3 is build-gated: the technique was patched mid-cycle, so the
-        // user needs to know which build to stay on.
+        // 27.3 is build-gated: worse_query was patched mid-cycle (beta 1 is
+        // the only worse_query build) and hotd0g covers the RC build, so the
+        // user needs to know which builds are allowed.
         if major == 27 && minor == 3 {
+            let builds = ExploitSupportPolicy.verifiedIOS27Builds
+                + ExploitSupportPolicy.verifiedIOS27HotD0gBuilds
             return Reason(key: "status.unsupported_ios27_build",
-                          arguments: [ExploitSupportPolicy.verifiedIOS27Builds.joined(separator: ", ")])
+                          arguments: [builds.joined(separator: ", ")])
         }
 
         return Reason(key: "status.unsupported_reason", arguments: [osVersion])

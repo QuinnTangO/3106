@@ -29,7 +29,8 @@ enum ContainerSizeMeter {
     /// to bytes that never included it.
     static func measureTotal(containerPath: String) -> Int64? {
         var st = stat()
-        guard lstat(containerPath, &st) == 0 else { return nil }
+        guard lstat(containerPath, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
         let mtime = Date(
             timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)
                 + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0

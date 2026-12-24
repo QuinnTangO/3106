@@ -21,6 +21,7 @@ swiftc -O \
   "$ROOT/ThreeOneOSSix/helpers/MigrationEngine.swift" \
   "$ROOT/ThreeOneOSSix/helpers/TaskCancellation.swift" \
   "$ROOT/ThreeOneOSSix/helpers/LaunchArtworkRenderer.swift" \
+  "$ROOT/Tests/MigrationSafetyExtraTests.swift" \
   "$HARNESS" \
   -o "$TMP/migration-tests"
 

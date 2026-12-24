@@ -1,4 +1,5 @@
 import SwiftUI
+import Darwin
 import CoreFoundation
 
 enum PlistStep: Hashable {
@@ -315,24 +316,44 @@ struct PlistEditorView: View {
 
     private func save() {
         guard let document else { return }
-        if let reason = FileEditSafetyPolicy.blockedReason(for: path) {
+        let canonical = FileEditSafetyPolicy.canonicalizedPath(path)
+        if let reason = FileEditSafetyPolicy.blockedReason(for: path)
+            ?? FileEditSafetyPolicy.blockedReason(for: canonical)
+            ?? FileEditSafetyPolicy.protectedContainerFolderReason(for: path)
+            ?? FileEditSafetyPolicy.protectedContainerFolderReason(for: canonical) {
             notice = PlistNotice(
                 title: language.text("plist.error_title"),
                 message: language.text(reason)
             )
             return
         }
+        var info = stat()
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) != S_IFLNK,
+              (info.st_mode & S_IFMT) == S_IFREG else {
+            notice = PlistNotice(title: language.text("plist.error_title"), message: language.text("filereplace.blocked.file_name"))
+            return
+        }
         isWorking = true
-        let path = path
+        let path = canonical
         DispatchQueue.global(qos: .userInitiated).async {
             do {
+                if let guardReason = FileEditSafetyPolicy.blockedReason(for: path)
+                    ?? FileEditSafetyPolicy.protectedContainerFolderReason(for: path) {
+                    throw BackupError.writeFailed(guardReason)
+                }
+                var now = stat()
+                guard lstat(path, &now) == 0, (now.st_mode & S_IFMT) != S_IFLNK,
+                      (now.st_mode & S_IFMT) == S_IFREG else {
+                    throw BackupError.targetIsSymbolicLink(path)
+                }
                 let data = try document.serialized()
                 guard !data.isEmpty else { throw PlistEditorError.invalidValue }
                 try VerifiedFileWriter.write(
                     data,
                     to: URL(fileURLWithPath: path),
                     feature: .file,
-                    reason: "plist edit"
+                    reason: "plist edit",
+                    atomicReplace: false
                 )
                 DispatchQueue.main.async {
                     isWorking = false

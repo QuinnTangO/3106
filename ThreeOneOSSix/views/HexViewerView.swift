@@ -1,4 +1,5 @@
 import SwiftUI
+import Darwin
 
 struct HexViewerView: View {
     @Environment(\.appLanguage) private var language
@@ -244,23 +245,42 @@ struct HexViewerView: View {
         var updated = data
         updated.replaceSubrange(offset..<(offset + bytes.count), with: bytes)
         guard updated.count == data.count else { return }
-        if let reason = FileEditSafetyPolicy.blockedReason(for: path) {
+        let canonical = FileEditSafetyPolicy.canonicalizedPath(path)
+        if let reason = FileEditSafetyPolicy.blockedReason(for: path)
+            ?? FileEditSafetyPolicy.blockedReason(for: canonical)
+            ?? FileEditSafetyPolicy.protectedContainerFolderReason(for: path)
+            ?? FileEditSafetyPolicy.protectedContainerFolderReason(for: canonical) {
             notice = HexNotice(
                 title: language.text("hex.error"),
                 message: language.text(reason)
             )
             return
         }
+        var info = stat()
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) != S_IFLNK,
+              (info.st_mode & S_IFMT) == S_IFREG else {
+            notice = HexNotice(title: language.text("hex.error"), message: language.text("filereplace.blocked.file_name"))
+            return
+        }
         isWorking = true
-        let path = path
+        let path = canonical
         let reason = "hex edit at \(offset)"
         DispatchQueue.global(qos: .userInitiated).async {
             do {
+                if let guardReason = FileEditSafetyPolicy.blockedReason(for: path)
+                    ?? FileEditSafetyPolicy.protectedContainerFolderReason(for: path) {
+                    throw BackupError.writeFailed(guardReason)
+                }
+                var now = stat()
+                guard lstat(path, &now) == 0, (now.st_mode & S_IFMT) == S_IFREG else {
+                    throw BackupError.targetIsSymbolicLink(path)
+                }
                 try VerifiedFileWriter.write(
                     updated,
                     to: URL(fileURLWithPath: path),
                     feature: .file,
-                    reason: reason
+                    reason: reason,
+                    atomicReplace: false
                 )
                 DispatchQueue.main.async {
                     data = updated

@@ -102,6 +102,7 @@ swiftc -O \
   "$ROOT/ThreeOneOSSix/helpers/RegionTargets.swift" \
   "$ROOT/ThreeOneOSSix/helpers/GestaltBootSafetyPolicy.swift" \
   "$ROOT/ThreeOneOSSix/helpers/WiFiSharePolicy.swift" \
+  "$ROOT/Tests/PolicyExtraTests.swift" \
   "$ROOT/Tests/main.swift" \
   -o "$TMP/policy-tests"
 

@@ -121,7 +121,29 @@ struct UnlockView: View {
                                          : "unlock.run"))
                 }
             }
-            .disabled(appState.kernelExploitRunning)
+            .disabled(appState.kernelExploitRunning || appState.kernelChainRetryBlocked)
+
+            if appState.kernelExploitRunning {
+                Button(role: .cancel) {
+                    appState.cancelKernelExploit()
+                } label: {
+                    HStack {
+                        Spacer()
+                        Text(language.text("common.cancel"))
+                        Spacer()
+                    }
+                }
+            }
+
+            if KernelExploit.requiresRebootBeforeRetry {
+                Text(language.text("unlock.kernel_reboot_required"))
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            } else if !appState.kernelExploitRunning && appState.kernelChainRetryBlocked {
+                Text(language.text("unlock.kernel_unverified_build"))
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
         } footer: {
             // Concrete, because a reboot mid-chain is a real outcome and the
             // user should know it before pressing rather than after.

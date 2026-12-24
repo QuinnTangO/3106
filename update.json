@@ -1,8 +1,1 @@
-{
-  "version": "3.2.12",
-  "build": 40,
-  "page": "https://gitee.com/tangzhanyuan/3106/releases/tag/v3.2.12",
-  "ipa": "https://gitee.com/tangzhanyuan/3106/releases/download/v3.2.12/3106-3.2.12-unsigned.ipa",
-  "notes": "开屏广告缓存精准锁死页按参考项目重做：概览卡、应用分组、行内定位/预览/加白/锁死、批量菜单与边界说明；新增防重建锁、白名单、自定义路径与清理器锁目录保护；iPhone 15+/现代 iPad 电池预设保护；Wi-Fi 用户名兼容；自签名环境文件选择改用 UIKit 选择器；项目地址展示 GitHub，更新下载仍走 Gitee。",
-  "published": "2026-11-27"
-}
+{"version":"3.2.13","build":41,"page":"https://gitee.com/tangzhanyuan/3106/releases/tag/v3.2.13","ipa":"https://gitee.com/tangzhanyuan/3106/releases/download/v3.2.13/3106-3.2.13-unsigned.ipa","notes":"3.2.13: hotd0g 后端与多后端回退加固、worse_query 交换安全同步、内核链防 panic 与精确 build/SoC 白名单及脏内核重启锁死、MobileGestalt 防白苹果统一写盘与物理身份救援、零售机禁开监管、文件/清理/迁移/备份包全链路防护加固。","published":"2026-12-24"}

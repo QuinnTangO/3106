@@ -320,23 +320,47 @@ enum AppSaveBackupService {
         // (same-volume, kept as .pre-restore-*) instead of the old
         // recordOriginalIfNeeded call that silently no-opped on directories
         // and then removeItem destroyed the live data with no backup.
-        pruneRestoreAsides(near: URL(fileURLWithPath: (containerPath as NSString).deletingLastPathComponent))
+        pruneRestoreAsides(near: URL(fileURLWithPath: containerPath))
         func restoreDirectory(source: URL, targetPath: String) throws {
-            var isDirectory: ObjCBool = false
-            if fm.fileExists(atPath: targetPath, isDirectory: &isDirectory) {
-                let targetURL = URL(fileURLWithPath: targetPath)
-                if isDirectory.boolValue {
-                    let asideURL = targetURL.deletingLastPathComponent()
-                        .appendingPathComponent(
-                            ".pre-restore-\(Int(Date().timeIntervalSince1970 * 1000))-\(targetURL.lastPathComponent)",
-                            isDirectory: true
-                        )
-                    try fm.moveItem(at: targetURL, to: asideURL)
-                } else {
-                    try fm.removeItem(at: targetURL)
+            let fm = FileManager.default
+            let targetURL = URL(fileURLWithPath: targetPath, isDirectory: true)
+            let parent = targetURL.deletingLastPathComponent()
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            // Stage complete copy on the same volume before touching live target.
+            let staging = parent.appendingPathComponent(
+                ".3106-restore-staging-\(UUID().uuidString)",
+                isDirectory: true
+            )
+            try fm.copyItem(at: source, to: staging)
+            defer { try? fm.removeItem(at: staging) }
+
+            var st = stat()
+            let targetExists = lstat(targetURL.path, &st) == 0
+            if targetExists {
+                guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                    throw SaveBackupError.restoreTargetUnavailable
                 }
             }
-            try fm.copyItem(at: source, to: URL(fileURLWithPath: targetPath))
+
+            if targetExists {
+                // Prefer atomic RENAME_SWAP: target path exists at every instant.
+                if renameatx_np(AT_FDCWD, staging.path, AT_FDCWD, targetURL.path, UInt32(RENAME_SWAP)) == 0 {
+                    // staging now holds the pre-restore live directory; keep as aside.
+                    let aside = parent.appendingPathComponent(
+                        ".pre-restore-\(Int(Date().timeIntervalSince1970 * 1000))-\(targetURL.lastPathComponent)-\(UUID().uuidString.prefix(4))"
+                    )
+                    _ = rename(staging.path, aside.path)
+                    return
+                }
+                // Fallback: atomic rename(2) over target (never move target away first).
+                guard rename(staging.path, targetURL.path) == 0 else {
+                    throw SaveBackupError.restoreTargetUnavailable
+                }
+                return
+            }
+            guard rename(staging.path, targetURL.path) == 0 else {
+                throw SaveBackupError.restoreTargetUnavailable
+            }
         }
 
         if let documentsSource {
