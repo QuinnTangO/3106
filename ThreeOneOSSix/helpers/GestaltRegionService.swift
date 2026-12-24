@@ -170,6 +170,71 @@ enum GestaltRegionService {
         SoundEffects.play(.confirm)
     }
 
+    /// Erosion-CN "Region Code LL Only" (`MGRegionUnlockMode.regionCodeOnly`):
+    /// writes ONLY `RegionCode` (`h63QSdBCiT/z0WU6rdQv6Q`, a String such as
+    /// `"LL"`), never `regionInfo` / `RegionInfoFromSysconfig` / `modelNumber`.
+    /// Pure reads never write (the upstream "polluted region toggle" bug came
+    /// from read/restore paths touching region state outside explicit apply).
+    static func applyRegionCodeOnly(enable: Bool) throws {
+        let key = GestaltKeys.regionCode
+        let canApplyPolicy: Bool
+        switch GestaltBootSafetyPolicy.decideValueWrite(key: key) {
+        case .allow:
+            canApplyPolicy = GestaltBootSafetyPolicy.classify(key) == .runtime
+        case .deny:
+            canApplyPolicy = false
+        }
+        guard canApplyPolicy else {
+            throw GestaltRegionError.blockedByBootSafety(key: key)
+        }
+
+        try GestaltPlistIO.withExclusiveAccess {
+            var root = try GestaltPlistIO.readRoot()
+            guard var extra = root["CacheExtra"] as? [String: Any] else {
+                throw GestaltRegionError.missingCacheExtra
+            }
+            guard extra[key] is String else {
+                throw GestaltRegionError.missingRegionFields
+            }
+
+            let fullKey = "CacheExtra.\(key)"
+            GestaltBaselineStore.shared.recordBaselineIfNeeded(
+                fullKey: fullKey,
+                currentValue: extra[key]
+            )
+            var baselineCode: String?
+            if let baseline = GestaltBaselineStore.shared.baseline(for: fullKey)?.value,
+               case .string(let value) = baseline {
+                baselineCode = value
+            }
+            if baselineCode == nil {
+                baselineCode = extra[key] as? String
+            }
+
+            let plan = KPZRegionCodeCore.makeWritePlan(
+                enable: enable,
+                cacheExtra: extra,
+                baselineCountryCode: baselineCode,
+                canApplyPolicy: canApplyPolicy
+            )
+            guard !plan.isEmpty else {
+                throw GestaltRegionError.blockedByBootSafety(key: key)
+            }
+            for (planKey, value) in plan.values {
+                guard planKey == key, extra[planKey] != nil else {
+                    throw GestaltRegionError.missingRegionFields
+                }
+                extra[planKey] = value
+            }
+            root["CacheExtra"] = extra
+            try GestaltPlistIO.writeRoot(
+                root,
+                reason: "region-code-only:\(enable ? "LL" : "restore")"
+            )
+        }
+        SoundEffects.play(.confirm)
+    }
+
     /// Change region to US (LL/A) with the regulatory model of the chosen
     /// native model. Writes only keys that already exist.
     static func applyRegion(nativeModel: GestaltSiriModel) throws {

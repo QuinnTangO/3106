@@ -65,6 +65,29 @@ struct AdLockScanSnapshot: Sendable {
     let scannedContainers: Int
     let deniedContainers: Int
     let cancelled: Bool
+    let abortedDueToXPCInterruption: Bool
+
+    init(
+        entries: [AdLockAppEntry],
+        scannedContainers: Int,
+        deniedContainers: Int,
+        cancelled: Bool,
+        abortedDueToXPCInterruption: Bool = false
+    ) {
+        self.entries = entries
+        self.scannedContainers = scannedContainers
+        self.deniedContainers = deniedContainers
+        self.cancelled = cancelled
+        self.abortedDueToXPCInterruption = abortedDueToXPCInterruption
+    }
+}
+
+/// Result of an in-memory / per-path custom-rule merge (never a full rescan).
+struct AdLockIncrementalSyncResult: Sendable {
+    let entries: [AdLockAppEntry]
+    let addedCount: Int
+    let removedCount: Int
+    let abortedDueToXPCInterruption: Bool
 }
 
 struct AdLockMutationResult: Identifiable, Sendable {
@@ -142,7 +165,8 @@ enum AdLockService {
 
         let selfBundleID = Bundle.main.bundleIdentifier ?? ""
         let selfAppGroupID = SandboxAccess.appGroup
-        let containers = enumerateContainers()
+        var interrupted = Hotd0gAccess.isXPCInterruptedActive()
+        let containers = interrupted ? [] : enumerateContainers(interrupted: &interrupted)
         progress?(0, containers.count)
 
         var entries: [AdLockAppEntry] = []
@@ -156,6 +180,15 @@ enum AdLockService {
                     scannedContainers: completed,
                     deniedContainers: denied,
                     cancelled: true
+                )
+            }
+            if interrupted || Hotd0gAccess.isXPCInterruptedActive() {
+                return AdLockScanSnapshot(
+                    entries: sorted(entries),
+                    scannedContainers: completed,
+                    deniedContainers: denied,
+                    cancelled: false,
+                    abortedDueToXPCInterruption: true
                 )
             }
 
@@ -174,22 +207,33 @@ enum AdLockService {
                 container,
                 cancel: cancel,
                 selfBundleID: selfBundleID,
-                selfAppGroupID: selfAppGroupID
+                selfAppGroupID: selfAppGroupID,
+                interrupted: &interrupted
             ) {
                 entries.append(entry)
-            } else {
+            } else if !interrupted {
                 denied += 1
             }
 
             completed += 1
             progress?(completed, containers.count)
+            if interrupted || Hotd0gAccess.isXPCInterruptedActive() {
+                return AdLockScanSnapshot(
+                    entries: sorted(entries),
+                    scannedContainers: completed,
+                    deniedContainers: denied,
+                    cancelled: false,
+                    abortedDueToXPCInterruption: true
+                )
+            }
         }
 
         return AdLockScanSnapshot(
             entries: sorted(entries),
             scannedContainers: completed,
             deniedContainers: denied,
-            cancelled: cancel.isCancelled
+            cancelled: cancel.isCancelled,
+            abortedDueToXPCInterruption: interrupted || Hotd0gAccess.isXPCInterruptedActive()
         )
     }
 
@@ -215,7 +259,8 @@ enum AdLockService {
         _ container: AdLockContainer,
         cancel: AdLockScanCancellationFlag,
         selfBundleID: String,
-        selfAppGroupID: String?
+        selfAppGroupID: String?,
+        interrupted: inout Bool
     ) -> AdLockAppEntry? {
         let containerRoot = AdLockPolicy.canonicalVarPath(container.containerPath)
         let isWhitelisted = AdLockWhitelistStore.shared.isContainerWhitelisted(
@@ -233,9 +278,17 @@ enum AdLockService {
 
         do {
             try SandboxAccess.withGrant(directory: container.containerPath, writable: false) {
+                if Hotd0gAccess.isXPCInterruptedActive() {
+                    interrupted = true
+                    return
+                }
                 // Pass A: curated paths.
                 for known in knownPaths {
                     if cancel.isCancelled { return }
+                    if Hotd0gAccess.isXPCInterruptedActive() {
+                        interrupted = true
+                        return
+                    }
                     let fullPath = (containerRoot as NSString)
                         .appendingPathComponent(known.relativePath)
                     if let item = inspectTarget(
@@ -258,6 +311,10 @@ enum AdLockService {
                 // Pass B: user-curated rules inside this container.
                 for rule in customRules {
                     if cancel.isCancelled { return }
+                    if Hotd0gAccess.isXPCInterruptedActive() {
+                        interrupted = true
+                        return
+                    }
                     let canonical = AdLockPolicy.canonicalVarPath(rule.fullPath)
                     guard canonical.hasPrefix(containerRoot + "/") else { continue }
                     let relative = String(canonical.dropFirst(containerRoot.count + 1))
@@ -287,6 +344,10 @@ enum AdLockService {
                 ]
                 for root in scanRoots {
                     if cancel.isCancelled { return }
+                    if Hotd0gAccess.isXPCInterruptedActive() {
+                        interrupted = true
+                        return
+                    }
                     let rootPath = (containerRoot as NSString).appendingPathComponent(root)
                     shallowScan(
                         directory: rootPath,
@@ -300,14 +361,20 @@ enum AdLockService {
                         selfAppGroupID: selfAppGroupID,
                         seen: &seen,
                         results: &items,
-                        cancel: cancel
+                        cancel: cancel,
+                        interrupted: &interrupted
                     )
                 }
             }
         } catch {
+            if isXPCInterruptionError(error) {
+                interrupted = true
+                return nil
+            }
             accessDenied = true
         }
 
+        if interrupted { return nil }
         guard !accessDenied else { return nil }
         guard !cancel.isCancelled else { return nil }
 
@@ -334,14 +401,23 @@ enum AdLockService {
         selfAppGroupID: String?,
         seen: inout Set<String>,
         results: inout [AdLockItem],
-        cancel: AdLockScanCancellationFlag
+        cancel: AdLockScanCancellationFlag,
+        interrupted: inout Bool
     ) {
-        guard depth <= maxDepth, !cancel.isCancelled else { return }
+        guard depth <= maxDepth, !cancel.isCancelled, !interrupted else { return }
+        if Hotd0gAccess.isXPCInterruptedActive() {
+            interrupted = true
+            return
+        }
         guard let dir = opendir(directory) else { return }
         defer { closedir(dir) }
 
         while let entryPointer = readdir(dir) {
-            if cancel.isCancelled { return }
+            if cancel.isCancelled || interrupted { return }
+            if Hotd0gAccess.isXPCInterruptedActive() {
+                interrupted = true
+                return
+            }
             let entry = entryPointer.pointee
             let nameLength = Int(entry.d_namlen)
             guard nameLength > 0,
@@ -400,7 +476,8 @@ enum AdLockService {
                         selfAppGroupID: selfAppGroupID,
                         seen: &seen,
                         results: &results,
-                        cancel: cancel
+                        cancel: cancel,
+                        interrupted: &interrupted
                     )
                 }
             } else if AdLockPolicy.isAdConfigFile(name: name) {
@@ -491,7 +568,7 @@ enum AdLockService {
 
     // MARK: - Containers
 
-    private static func enumerateContainers() -> [AdLockContainer] {
+    private static func enumerateContainers(interrupted: inout Bool) -> [AdLockContainer] {
         var containers: [AdLockContainer] = []
         var seenApps = Set<String>()
 
@@ -518,11 +595,15 @@ enum AdLockService {
             )
         }
 
-        containers.append(contentsOf: enumerateAppGroups())
+        if !interrupted && !Hotd0gAccess.isXPCInterruptedActive() {
+            containers.append(contentsOf: enumerateAppGroups(interrupted: &interrupted))
+        } else {
+            interrupted = true
+        }
         return containers
     }
 
-    private static func enumerateAppGroups() -> [AdLockContainer] {
+    private static func enumerateAppGroups(interrupted: inout Bool) -> [AdLockContainer] {
         let root = AdLockCatalog.appGroupRoot
         var results: [AdLockContainer] = []
         var seen = Set<String>()
@@ -533,10 +614,16 @@ enum AdLockService {
                 names = (try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []
             }
         } catch {
+            if isXPCInterruptionError(error) {
+                interrupted = true
+            }
             return []
         }
-
         for name in names.sorted() {
+            if interrupted || Hotd0gAccess.isXPCInterruptedActive() {
+                interrupted = true
+                return []
+            }
             let lower = name.lowercased()
             guard lower.hasPrefix("group.") else { continue }
             let path = (root as NSString).appendingPathComponent(name)
@@ -1014,4 +1101,321 @@ enum AdLockService {
         walk(path, depth: 0)
         return total
     }
+
+    // MARK: - XPC interruption & incremental custom-rule sync
+
+    private static func isXPCInterruptionError(_ error: Error) -> Bool {
+        if let failure = error as? GrantFailure,
+           case .denied(let code, _, _) = failure,
+           code == Hotd0gAccess.xpcInterruptedCode {
+            return true
+        }
+        if let localized = (error as? LocalizedError)?.errorDescription,
+           localized.contains("sandbox.error.xpc_interrupted_4097") {
+            return true
+        }
+        if (error as NSError).code == Int(Hotd0gAccess.xpcInterruptedCode) {
+            return true
+        }
+        return Hotd0gAccess.isXPCInterruptedActive()
+    }
+
+    private static func copyItem(
+        _ item: AdLockItem,
+        isCustomRule: Bool? = nil,
+        bytes: Int64? = nil,
+        isWhitelisted: Bool,
+        isPathWhitelisted: Bool,
+        isContainerWhitelisted: Bool
+    ) -> AdLockItem {
+        AdLockItem(
+            id: item.id,
+            fullPath: item.fullPath,
+            relativePath: item.relativePath,
+            isDirectory: item.isDirectory,
+            marker: item.marker,
+            isCustomRule: isCustomRule ?? item.isCustomRule,
+            mode: item.mode,
+            cachedBytes: bytes ?? item.cachedBytes,
+            hasSentinel: item.hasSentinel,
+            isWhitelisted: isWhitelisted,
+            isPathWhitelisted: isPathWhitelisted,
+            isContainerWhitelisted: isContainerWhitelisted
+        )
+    }
+
+    private static func copyEntry(
+        _ entry: AdLockAppEntry,
+        items: [AdLockItem],
+        isWhitelisted: Bool? = nil
+    ) -> AdLockAppEntry {
+        AdLockAppEntry(
+            id: entry.id,
+            containerID: entry.containerID,
+            displayName: entry.displayName,
+            containerPath: entry.containerPath,
+            isAppGroup: entry.isAppGroup,
+            isWhitelisted: isWhitelisted ?? entry.isWhitelisted,
+            items: items
+        )
+    }
+
+    /// O(n) in-memory whitelist flag recompute — performs ZERO disk IO and ZERO
+    /// sandbox grants. Used by the whitelist notification handler.
+    static func recomputingWhitelistFlags(
+        entries: [AdLockAppEntry],
+        rules: [AdLockRule] = AdLockWhitelistStore.shared.rulesSnapshot()
+    ) -> [AdLockAppEntry] {
+        entries.map { entry in
+            let containerWhitelisted = AdLockPolicy.isWhitelistedContainer(
+                id: entry.containerID,
+                isAppGroup: entry.isAppGroup,
+                rules: rules
+            )
+            let items = entry.items.map { item -> AdLockItem in
+                let pathWhitelisted = AdLockPolicy.isPathWhitelisted(item.fullPath, rules: rules)
+                return copyItem(
+                    item,
+                    isWhitelisted: containerWhitelisted || pathWhitelisted,
+                    isPathWhitelisted: pathWhitelisted,
+                    isContainerWhitelisted: containerWhitelisted
+                )
+            }
+            return copyEntry(entry, items: items, isWhitelisted: containerWhitelisted)
+        }
+    }
+
+    /// Incremental custom-path merge:
+    /// - removed rules are removed in memory (curated/ad-config items are kept);
+    /// - only newly added rule paths are measured on disk, inside a per-container
+    ///   read-only grant, never triggering a full container rescan;
+    /// - `-4097` / XPC cooldown aborts the remaining batch and marks the result
+    ///   incomplete (`abortedDueToXPCInterruption == true`).
+    static func syncCustomRulesIncrementally(
+        currentEntries: [AdLockAppEntry],
+        refreshExistingCustomDiskState: Bool = false,
+        cancel: AdLockScanCancellationFlag = AdLockScanCancellationFlag()
+    ) -> AdLockIncrementalSyncResult {
+        let customRules = AdLockCustomWatchStore.shared.rulesSnapshot()
+        let whitelistRules = AdLockWhitelistStore.shared.rulesSnapshot()
+        var ruleByPath: [String: AdLockCustomRule] = [:]
+        for rule in customRules {
+            ruleByPath[AdLockPolicy.canonicalVarPath(rule.fullPath)] = rule
+        }
+
+        var removedCount = 0
+        var mergedEntries: [AdLockAppEntry] = []
+        var existingPaths = Set<String>()
+
+        for entry in currentEntries {
+            let containerWhitelisted = AdLockPolicy.isWhitelistedContainer(
+                id: entry.containerID,
+                isAppGroup: entry.isAppGroup,
+                rules: whitelistRules
+            )
+            let curated = Set(
+                AdLockCatalog.knownPaths(for: entry.isAppGroup ? "" : entry.containerID)
+                    .map { $0.relativePath.lowercased() }
+            )
+            var keptItems: [AdLockItem] = []
+            for item in entry.items {
+                let canonical = AdLockPolicy.canonicalVarPath(item.fullPath)
+                let matchedRule = ruleByPath[canonical]
+                if item.isCustomRule && matchedRule == nil {
+                    let leaf = (item.relativePath as NSString).lastPathComponent.lowercased()
+                    let isBuiltIn = curated.contains(item.relativePath.lowercased()) ||
+                        AdLockPolicy.classifyAdFolder(name: leaf) != nil ||
+                        AdLockPolicy.isAdConfigFile(name: leaf)
+                    if !isBuiltIn {
+                        removedCount += 1
+                        continue
+                    }
+                }
+
+                var nextBytes = item.cachedBytes
+                if refreshExistingCustomDiskState, matchedRule != nil, !cancel.isCancelled {
+                    var status = stat()
+                    if lstat(canonical, &status) == 0,
+                       (status.st_mode & S_IFMT) == S_IFDIR {
+                        nextBytes = fastFolderSize(atPath: canonical, maxDepth: 6, cancel: cancel)
+                    }
+                }
+
+                let pathWhitelisted = AdLockPolicy.isPathWhitelisted(canonical, rules: whitelistRules)
+                let updated = copyItem(
+                    item,
+                    isCustomRule: matchedRule != nil,
+                    bytes: nextBytes,
+                    isWhitelisted: containerWhitelisted || pathWhitelisted,
+                    isPathWhitelisted: pathWhitelisted,
+                    isContainerWhitelisted: containerWhitelisted
+                )
+                keptItems.append(updated)
+                existingPaths.insert(canonical)
+            }
+            mergedEntries.append(copyEntry(entry, items: keptItems, isWhitelisted: containerWhitelisted))
+        }
+
+        let newRules = customRules
+            .filter { !existingPaths.contains(AdLockPolicy.canonicalVarPath($0.fullPath)) }
+            .sorted { $0.addedAt < $1.addedAt }
+
+        if newRules.isEmpty {
+            return AdLockIncrementalSyncResult(
+                entries: sorted(mergedEntries),
+                addedCount: 0,
+                removedCount: removedCount,
+                abortedDueToXPCInterruption: false
+            )
+        }
+
+        struct ContainerLookup {
+            let containerID: String
+            let displayName: String
+            let containerPath: String
+            let isAppGroup: Bool
+        }
+
+        var lookups: [ContainerLookup] = []
+        var seenLookupPaths = Set<String>()
+        for entry in currentEntries {
+            let path = AdLockPolicy.canonicalVarPath(entry.containerPath)
+            if seenLookupPaths.insert(path).inserted {
+                lookups.append(ContainerLookup(
+                    containerID: entry.containerID,
+                    displayName: entry.displayName,
+                    containerPath: path,
+                    isAppGroup: entry.isAppGroup
+                ))
+            }
+        }
+
+        // Catalog metadata fallback only (no container scanning) for a custom
+        // rule inside a container that previously had zero AdLock items.
+        var catalogApps: [InstalledApp]? = nil
+        func containerForPath(_ canonical: String) -> ContainerLookup? {
+            if let existing = lookups.filter({
+                canonical.hasPrefix($0.containerPath + "/")
+            }).sorted(by: { $0.containerPath.count > $1.containerPath.count }).first {
+                return existing
+            }
+            if catalogApps == nil {
+                catalogApps = ContainerStore.installedAppsFromCatalog(includeExtensions: false)
+            }
+            for app in catalogApps ?? [] {
+                let root = AdLockPolicy.canonicalVarPath(app.containerPath)
+                guard canonical.hasPrefix(root + "/") else { continue }
+                let candidate = ContainerLookup(
+                    containerID: app.bundleID,
+                    displayName: app.name,
+                    containerPath: root,
+                    isAppGroup: false
+                )
+                lookups.append(candidate)
+                return candidate
+            }
+            return nil
+        }
+
+        let selfBundleID = Bundle.main.bundleIdentifier ?? ""
+        let selfAppGroupID = SandboxAccess.appGroup
+        var aborted = false
+        var addedByContainer: [String: [AdLockItem]] = [:]
+        var addedCount = 0
+
+        for rule in newRules {
+            if cancel.isCancelled { break }
+            if Hotd0gAccess.isXPCInterruptedActive() {
+                aborted = true
+                break
+            }
+            let canonical = AdLockPolicy.canonicalVarPath(rule.fullPath)
+            guard let container = containerForPath(canonical) else { continue }
+            let isContainerWhitelisted = AdLockWhitelistStore.shared.isContainerWhitelisted(
+                id: container.containerID,
+                isAppGroup: container.isAppGroup
+            )
+            let relative = String(canonical.dropFirst(container.containerPath.count + 1))
+            do {
+                var found: AdLockItem? = nil
+                try SandboxAccess.withGrant(directory: container.containerPath, writable: false) {
+                    found = inspectTarget(
+                        path: canonical,
+                        relativePath: relative,
+                        containerRoot: container.containerPath,
+                        containerID: container.containerID,
+                        isAppGroup: container.isAppGroup,
+                        isContainerWhitelisted: isContainerWhitelisted,
+                        isCustomRule: true,
+                        marker: rule.note.isEmpty ? (relative as NSString).lastPathComponent : rule.note,
+                        selfBundleID: selfBundleID,
+                        selfAppGroupID: selfAppGroupID,
+                        cancel: cancel
+                    )
+                }
+                if Hotd0gAccess.isXPCInterruptedActive() {
+                    aborted = true
+                    break
+                }
+                if let found {
+                    let key = (container.isAppGroup ? "g:" : "a:") + container.containerID.lowercased()
+                    var bucket = addedByContainer[key] ?? []
+                    if !bucket.contains(where: { $0.id == found.id }) {
+                        bucket.append(found)
+                        addedByContainer[key] = bucket
+                        existingPaths.insert(found.id)
+                        addedCount += 1
+                    }
+                }
+            } catch {
+                if isXPCInterruptionError(error) {
+                    aborted = true
+                    break
+                }
+            }
+        }
+
+        for index in mergedEntries.indices {
+            let key = mergedEntries[index].id
+            guard let extra = addedByContainer.removeValue(forKey: key), !extra.isEmpty else { continue }
+            var combined = mergedEntries[index].items
+            for item in extra where !combined.contains(where: { $0.id == item.id }) {
+                combined.append(item)
+            }
+            combined.sort { $0.relativePath.localizedCaseInsensitiveCompare($1.relativePath) == .orderedAscending }
+            mergedEntries[index] = copyEntry(mergedEntries[index], items: combined)
+        }
+
+        // Build entries for containers that were not present before.
+        for (key, items) in addedByContainer where !items.isEmpty {
+            guard let first = items.first,
+                  let lookup = lookups.first(where: {
+                      key == ($0.isAppGroup ? "g:" : "a:") + $0.containerID.lowercased() &&
+                          first.fullPath.hasPrefix($0.containerPath + "/")
+                  }) else { continue }
+            let wl = AdLockWhitelistStore.shared.isContainerWhitelisted(
+                id: lookup.containerID,
+                isAppGroup: lookup.isAppGroup
+            )
+            mergedEntries.append(AdLockAppEntry(
+                id: key,
+                containerID: lookup.containerID,
+                displayName: lookup.displayName,
+                containerPath: lookup.containerPath,
+                isAppGroup: lookup.isAppGroup,
+                isWhitelisted: wl,
+                items: items.sorted {
+                    $0.relativePath.localizedCaseInsensitiveCompare($1.relativePath) == .orderedAscending
+                }
+            ))
+        }
+
+        return AdLockIncrementalSyncResult(
+            entries: sorted(mergedEntries),
+            addedCount: addedCount,
+            removedCount: removedCount,
+            abortedDueToXPCInterruption: aborted
+        )
+    }
+
 }

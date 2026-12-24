@@ -18,7 +18,7 @@
 
 | Item | Value |
 | --- | --- |
-| Version | **3.2.13** (test candidate, build 41, not yet published; latest public stable release remains **v3.2.12** / build 40) |
+| Version | **3.2.13** (test candidate, build 42, not yet published; latest public stable release remains **v3.2.12** / build 40) |
 | Current release | **v3.2.12** (build 40, 2026-11-27: splash ad cache page rebuilt to match the reference layout (overview card, per-app sections, inline locate/preview/ignore/lock actions, batch menu, boundary card); 26 apps / 65 paths + shallow SDK scan, `0555` + `.erosion_adlock` anti-recreate lock, whitelist, custom paths, batch restore; file picking uses the UIKit picker for self-signed builds; cleaner skips locked directories; iPhone 15+/modern iPad battery-preset guard; Wi-Fi username compatibility; Settings project address shows GitHub while updates/downloads stay on Gitee. SHA256 per `dist/SHA256SUMS.txt`) |
 | Previous release | **v3.2.11** (build 38, 2026-11-25: update check moved to Gitee; read-only IOSurface UAF probe; SHA256 per `dist/SHA256SUMS.txt`) |
 | Supported systems | iOS 17.0–18.7.1 (kernel chain restricted to exact build + SoC allowlist) · 26.0–26.6.1 (plus 26.6.2 only `23G90`) · 26.7–26.7.3 · 27.0–27.2 · 27.3 beta 1 (`24C5037i`) · 27.3.0 `24C` train builds (`24C69` verified; other valid `24C` builds gated by a live grant/read-write probe) |
@@ -107,13 +107,20 @@
 - Sources: AltGallery as the sole default source (AltStore-format adapter); downloaded IPAs hand off to the share sheet.
 - Update check: automatic at launch + 5-minute foreground throttle + manual; prompt offers Cancel / Update; risk system: structured copy + full-screen red confirmation + version-limited red banner.
 
+## Personalization Studio & Maintenance Tools (3.2.13 test candidate, unpublished)
+
+- The Features home adds a persistent global search bar covering existing and new tools, plus a Personalization Studio page with its own filter.
+- New customization modules: Wallet card faces, status bar overrides, Liquid Glass / Metal HUD / system switches, camera preference switches, lockscreen passcode themes (segmented with dialer keypad), custom WebClip icons and local home layout sort/group + snapshots, Home Screen badges via SQL transactions + Shortcuts intents, AirDrop permanent Everyone, Watch cross-version pairing, CarPlay `.cpbitmap` wallpapers, call-recording tone silence, allowlisted settings transfer.
+- New maintenance & diagnostic tools: ad smart sniffer and incremental custom-rule sync, deep slimming, `.m4r` ringtone maker, APFS CoW staging vault with transactional rollback, AppGroup routing rule injection and Safari bookmark export, lossless Voice Memos packaging and model cache stats, AI 3-channel diagnostics, Powerlog battery telemetry, and `.ips` panic/jetsam/crash classification.
+- hotd0g gains `local-swap` relative bookmark grants and fast-fail `-4097` circuit breaking on VoiceShortcuts XPC interruption.
+
 ## Install & signing
 
 The IPA is unsigned and must be signed with your own tool (LCSign / Sideloadly / Impactor / Xcode).
 
 **iOS 26.7+ / 27.x must keep the App Group entitlement** (Sideloadly drops it; use Impactor or Xcode).
 
-Latest public release: `3106-3.2.12-unsigned.ipa` / build 40 (SHA256 in `dist/SHA256SUMS.txt`). Local test candidate: `3106-3.2.13-unsigned.ipa` / build 41 (not yet published, SHA256 `be1215d0595db1935b4636f7c141568af7ed853347a934fedc3518628559d671`). On iOS 17/18, tap the Unlock banner at the top of the main screen once per launch; overwrite installs no longer replay onboarding.
+Latest public release: `3106-3.2.12-unsigned.ipa` / build 40 (SHA256 in `dist/SHA256SUMS.txt`). Local test candidate: `3106-3.2.13-unsigned.ipa` / build 42 (not yet published, SHA256 `32d31924e7b0b2a69fc1c46201d137e0c43ce9b38538428477d487536230571e`). On iOS 17/18, tap the Unlock banner at the top of the main screen once per launch; overwrite installs no longer replay onboarding.
 
 ## Download & update check
 

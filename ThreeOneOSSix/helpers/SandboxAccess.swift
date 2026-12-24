@@ -337,6 +337,7 @@ enum SandboxAccess {
                     build: AppInfo.cachedOSBuild
                 )
                 if (nonContainer || supportsHD || isHotd0gFallbackActive()),
+                   !Hotd0gAccess.isXPCInterruptedActive(),
                    Hotd0gAccess.connect() {
                     let hd = Hotd0gAccess.grant(path: canon, writable: writable)
                     if hd >= 0 {
@@ -346,6 +347,9 @@ enum SandboxAccess {
                         )
                         SandboxDiagnostics.record(code: hd, path: clean, backend: "hotd0g(fallback)")
                         return hd
+                    }
+                    if hd == Hotd0gAccess.xpcInterruptedCode {
+                        handle = hd
                     }
                 }
             }

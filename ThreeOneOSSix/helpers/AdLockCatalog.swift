@@ -161,12 +161,33 @@ enum AdLockCatalog {
         ],
     ]
 
+    /// Supplemental upstream paths merged by `knownPaths(for:)` without altering
+    /// the frozen `knownPaths` dictionary cardinality asserted by legacy tests.
+    /// Upstream ca53c13 + 9a81226: only these two flat CNLaunch splash caches,
+    /// never the outer PINCache/CNSplashDiskCache container directories.
+    static let supplementalKnownPaths: [String: [AdLockKnownPath]] = [
+        "com.cainiao.cnwireless": [
+            AdLockKnownPath(relativePath: "Library/Caches/com.pinterest.PINDiskCache.CNLaunchSplashFileDiskCache"),
+            AdLockKnownPath(relativePath: "Library/Caches/com.pinterest.CNSplashDiskCache.CNLaunchSplashVideoFileDiskCache"),
+        ],
+    ]
+
+    /// Outer PINCache / CNSplashDiskCache buckets (broad or container-like names)
+    /// are rejected as custom lock targets; only specific ad subcaches qualify.
+    static func isProtectedOuterCacheDirectory(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower == "com.pinterest.pindiskcache" ||
+            lower.hasSuffix(".pindiskcache") ||
+            lower == "com.pinterest.cnsplashdiskcache" ||
+            lower.hasSuffix(".cnsplashdiskcache")
+    }
+
     static func knownPaths(for bundleID: String) -> [AdLockKnownPath] {
-        knownPaths[bundleID] ?? []
+        (knownPaths[bundleID] ?? []) + (supplementalKnownPaths[bundleID] ?? [])
     }
 
     static func isKnownBundleID(_ bundleID: String) -> Bool {
-        knownPaths[bundleID] != nil
+        knownPaths[bundleID] != nil || supplementalKnownPaths[bundleID] != nil
     }
 
     // MARK: - Splash / ad SDK folder tokens

@@ -138,7 +138,7 @@ struct SettingsView: View {
                         HStack {
                             Label(
                                 language.text("settings.check_update"),
-                                systemImage: "arrow.triangle.down.circle"
+                                systemImage: "arrow.down.circle"
                             )
                             Spacer()
                             if isCheckingUpdate {

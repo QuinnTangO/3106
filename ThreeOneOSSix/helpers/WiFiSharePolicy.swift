@@ -130,7 +130,38 @@ enum WiFiSharePolicy {
         guard candidatePath == rootPath || candidatePath.hasPrefix(rootPath + "/") else {
             return nil
         }
+        // Also contain after following symlinks: a link inside the shared root
+        // must not expose a file or destination folder outside that root.
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+        guard isResolvedPath(resolvedCandidate, withinRoot: resolvedRoot) else {
+            return nil
+        }
         return candidate
+    }
+
+    /// Pure component-boundary containment check for already resolved paths.
+    static func isResolvedPath(_ path: String, withinRoot root: String) -> Bool {
+        let cleanRoot = (root as NSString).standardizingPath
+        let cleanPath = (path as NSString).standardizingPath
+        guard cleanRoot != "/", !cleanRoot.isEmpty else { return false }
+        return cleanPath == cleanRoot || cleanPath.hasPrefix(cleanRoot + "/")
+    }
+
+    // MARK: - HTTP security headers (upstream f449d10)
+
+    /// Returns complete header lines without CRLF. Callers own Cache-Control
+    /// and Content-Length so no duplicate/conflicting headers are emitted.
+    static func securityHeaderLines(forHTML: Bool) -> [String] {
+        let policy = forHTML
+            ? "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            : "default-src 'none'; frame-ancestors 'none'"
+        return [
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY",
+            "Referrer-Policy: no-referrer",
+            "Content-Security-Policy: \(policy)",
+        ]
     }
 
     // MARK: - Upload naming

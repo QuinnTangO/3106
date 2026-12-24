@@ -102,6 +102,36 @@ swiftc -O \
   "$ROOT/ThreeOneOSSix/helpers/RegionTargets.swift" \
   "$ROOT/ThreeOneOSSix/helpers/GestaltBootSafetyPolicy.swift" \
   "$ROOT/ThreeOneOSSix/helpers/WiFiSharePolicy.swift" \
+  "$ROOT/ThreeOneOSSix/Features/Shared/FXLayoutCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/PrefsFX/PFXPreferenceCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/PrefsFX/PFXLiquidGlassCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/PrefsFX/PFXSystemTweaksCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/PrefsFX/PFXCameraSwitchesCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/PrefsFX/PFXRadioCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/PrefsFX/PFXSettingsTransferCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/KeypadLockFX/KLXCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/CardFX/CFXWalletCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/CardFX/CFXCarPlayCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/CardFX/CFXCallToneCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/StatusBadgeIconFX/SBXBinaryPlistCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/StatusBadgeIconFX/SBXStatusCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/StatusBadgeIconFX/SBXStatusArchiveCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/StatusBadgeIconFX/SBXBadgeCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/StatusBadgeIconFX/SBXWebClipCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/HomeLayoutFX/HLXCore.swift" \
+  "$ROOT/ThreeOneOSSix/helpers/KeypadThemeCore.swift" \
+  "$ROOT/ThreeOneOSSix/helpers/RegionCodeOnlyCore.swift" \
+  "$ROOT/ThreeOneOSSix/helpers/AdSnifferCore.swift" \
+  "$ROOT/ThreeOneOSSix/helpers/DeepSlimCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/RingtoneFX/RMXRingtoneCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/CrossMediaFX/RMXHubCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/CrossMediaFX/RMXVoiceCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/DiagFX/DGZAICore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/DiagFX/DGZPowerCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/DiagFX/DGZCrashCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/VaultFX/AVXVaultCore.swift" \
+  "$ROOT/ThreeOneOSSix/Features/Shared/HubSearchCore.swift" \
+  "$ROOT/Tests/FeatureSyncExtraTests.swift" \
   "$ROOT/Tests/PolicyExtraTests.swift" \
   "$ROOT/Tests/main.swift" \
   -o "$TMP/policy-tests"

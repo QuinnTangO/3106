@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum KeypadKey: String, CaseIterable, Identifiable {
     case one, two, three, four, five, six, seven, eight, nine, star, zero, pound
@@ -63,6 +64,9 @@ enum KeypadThemeError: Error, Equatable {
     case imageInvalid
     case writeFailed
     case noBackup
+    /// No existing valid cached key PNG matched for replacement — never create
+    /// theoretical key files from scratch (they pollute subsequent theme switches).
+    case noReplaceableFiles
 }
 
 extension KeypadThemeError: LocalizedError {
@@ -74,6 +78,7 @@ extension KeypadThemeError: LocalizedError {
         case .imageInvalid: return "The selected image could not be read."
         case .writeFailed: return "The keypad image could not be written."
         case .noBackup: return "There is no original keypad backup to restore."
+        case .noReplaceableFiles: return localizationKey
         }
     }
 
@@ -85,6 +90,7 @@ extension KeypadThemeError: LocalizedError {
         case .imageInvalid: return "keypad.error.image"
         case .writeFailed: return "keypad.error.write"
         case .noBackup: return "keypad.error.no_backup"
+        case .noReplaceableFiles: return "kpz.keypad.no_replaceable_files"
         }
     }
 }
@@ -99,18 +105,31 @@ enum KeypadThemeService {
             if grant >= 0 { SandboxAccess.release(grant) }
         }
 
+        let existingNames = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        let prefixes = candidatePrefixes(existingNames: existingNames, savedPrefix: regCode)
+
         var images: [KeypadKey: Data] = [:]
         for key in KeypadKey.allCases {
-            for variant in KeypadKey.variants {
-                let url = directory.appendingPathComponent(regCode + key.fileKey + variant)
-                if let data = try? Data(contentsOf: url), !data.isEmpty {
+            // Only consider files actually present in this cache directory, in
+            // `other-` / locale prefix priority order; skip 0-byte placeholders
+            // and non-PNG / undecodable files.
+            let candidates = KPZKeypadCore.matchingExistingFileNames(
+                keyFragment: key.fileKey,
+                variantSuffixes: KeypadKey.variants,
+                prefixes: prefixes,
+                existingFileNames: existingNames
+            )
+            for name in candidates {
+                let url = directory.appendingPathComponent(name)
+                if let data = try? Data(contentsOf: url), isValidCachePNG(data) {
                     images[key] = data
                     break
                 }
             }
         }
+
         return KeypadThemeState(
-            containerPath: container,
+            containerPath: container.path,
             telephonyPath: directory.path,
             regCode: regCode,
             images: images
@@ -119,30 +138,85 @@ enum KeypadThemeService {
 
     static func apply(images: [KeypadKey: Data]) throws {
         guard !images.isEmpty else { return }
-        let (_, directory, regCode, grant) = try resolve()
+
+        // Decode all user images up front so invalid input fails before any
+        // cache file is touched.
+        var decoded: [KeypadKey: UIImage] = [:]
+        for (key, data) in images {
+            guard !data.isEmpty, let image = UIImage(data: data) else {
+                throw KeypadThemeError.imageInvalid
+            }
+            decoded[key] = image
+        }
+
+        let (container, directory, regCode, grant) = try resolve()
         defer {
             if grant >= 0 { SandboxAccess.release(grant) }
         }
 
-        var applied = Set(UserDefaults.standard.stringArray(forKey: appliedTargetsKey) ?? [])
-        for (key, data) in images {
-            guard !data.isEmpty else { throw KeypadThemeError.imageInvalid }
-            for variant in KeypadKey.variants {
-                let target = directory.appendingPathComponent(regCode + key.fileKey + variant)
-                do {
-                    try VerifiedFileWriter.write(
-                        data,
-                        to: target,
-                        feature: .keypad,
-                        reason: "keypad \(key.rawValue)"
+        try SandboxAccess.withGrant(directory: directory.path, writable: true) {
+            let directoryPath = directory.path
+            let existingNames = (try? FileManager.default.contentsOfDirectory(atPath: directoryPath)) ?? []
+            let prefixes = candidatePrefixes(existingNames: existingNames, savedPrefix: regCode)
+
+            // Validate target cache PNGs once: PNG magic header + non-empty +
+            // decodable image. Zero-byte placeholders / corrupted files are
+            // excluded from replacement candidates.
+            var validExistingPNG: [String: Data] = [:]
+            for name in existingNames where KPZKeypadCore.isPNGFileName(name) {
+                let url = directory.appendingPathComponent(name)
+                guard let data = try? Data(contentsOf: url), isValidCachePNG(data) else { continue }
+                validExistingPNG[name] = data
+            }
+
+            var replacedPaths: [String] = []
+            var appliedTargets = Set(UserDefaults.standard.stringArray(forKey: appliedTargetsKey) ?? [])
+            let orderedKeys = decoded.keys.sorted { $0.rawValue < $1.rawValue }
+
+            for key in orderedKeys {
+                guard let sourceImage = decoded[key] else { continue }
+                // Never synthesize theoretical filenames: replace ONLY matching
+                // PNG files that already exist in the target cache directory.
+                let matchedNames = KPZKeypadCore.matchingExistingFileNames(
+                    keyFragment: key.fileKey,
+                    variantSuffixes: KeypadKey.variants,
+                    prefixes: prefixes,
+                    existingFileNames: Array(validExistingPNG.keys)
+                )
+                for name in matchedNames {
+                    guard let originalData = validExistingPNG[name] else { continue }
+                    let targetURL = directory.appendingPathComponent(name)
+                    let pixelSize = originalPixelSize(of: originalData)
+                    let size = KPZKeypadCore.targetPixelSize(
+                        originalPixelWidth: pixelSize.width,
+                        originalPixelHeight: pixelSize.height
                     )
-                    applied.insert(target.path)
-                } catch {
-                    throw KeypadThemeError.writeFailed
+                    let outputData = try renderPNG(image: sourceImage, pixelWidth: size.width, pixelHeight: size.height)
+                    do {
+                        try VerifiedFileWriter.write(
+                            outputData,
+                            to: targetURL,
+                            feature: .keypad,
+                            reason: "keypad apply \(key.rawValue)",
+                            containerPath: container.path,
+                            atomicReplace: false
+                        )
+                    } catch {
+                        throw KeypadThemeError.writeFailed
+                    }
+                    replacedPaths.append(targetURL.path)
+                    appliedTargets.insert(targetURL.path)
                 }
             }
+
+            // Nothing existing was replaced: ask the user to cycle a keyboard
+            // theme in Settings first so TelephonyUI populates real key PNGs.
+            guard !replacedPaths.isEmpty else {
+                throw KeypadThemeError.noReplaceableFiles
+            }
+
+            UserDefaults.standard.set(Array(appliedTargets), forKey: appliedTargetsKey)
         }
-        UserDefaults.standard.set(Array(applied), forKey: appliedTargetsKey)
     }
 
     static func reset() throws {
@@ -151,31 +225,92 @@ enum KeypadThemeService {
             if grant >= 0 { SandboxAccess.release(grant) }
         }
 
-        let originals = BackupCenter.shared.records(feature: .keypad)
+        let restoredRecords = BackupCenter.shared.records(feature: .keypad)
             .filter { $0.kind == .original }
         var restoredPaths = Set<String>()
-        for record in originals {
-            if (try? BackupCenter.shared.restore(record)) != nil {
+        for record in restoredRecords {
+            let parent = URL(fileURLWithPath: record.targetPath).deletingLastPathComponent().path
+            guard parent == directory.path else { continue }
+            do {
+                try BackupCenter.shared.restore(record)
                 restoredPaths.insert(record.targetPath)
+            } catch {
+                throw KeypadThemeError.noBackup
             }
         }
 
         let applied = Set(UserDefaults.standard.stringArray(forKey: appliedTargetsKey) ?? [])
-        guard !applied.isEmpty || !restoredPaths.isEmpty else {
-            throw KeypadThemeError.noBackup
-        }
-        for path in applied where !restoredPaths.contains(path) {
-            let url = URL(fileURLWithPath: path)
-            guard url.deletingLastPathComponent().standardizedFileURL.path
-                    == directory.standardizedFileURL.path else { continue }
-            if FileManager.default.fileExists(atPath: path) {
-                try? FileManager.default.removeItem(at: url)
+        let fileManager = FileManager.default
+        var failedRemoval = false
+        for path in applied.sorted() where (path as NSString).deletingLastPathComponent == directory.path {
+            // Never delete files for which an original backup was restored.
+            guard !restoredPaths.contains(path) else { continue }
+            if fileManager.fileExists(atPath: path) {
+                // Only legacy leftovers created by older builds (which created
+                // non-existent key files) may be removed here.
+                do {
+                    try fileManager.removeItem(atPath: path)
+                } catch {
+                    failedRemoval = true
+                }
             }
         }
+        if failedRemoval || (restoredPaths.isEmpty && applied.isEmpty) {
+            throw KeypadThemeError.noBackup
+        }
+
         UserDefaults.standard.removeObject(forKey: appliedTargetsKey)
+        UserDefaults.standard.removeObject(forKey: "keypad.defaultPrefix")
     }
 
-    private static func resolve() throws -> (String, URL, String, Int64) {
+    // MARK: - Private helpers
+
+    private static func isValidCachePNG(_ data: Data) -> Bool {
+        KPZKeypadCore.isValidPNGHeader(data) && UIImage(data: data) != nil
+    }
+
+    private static func originalPixelSize(of data: Data) -> (width: Int, height: Int) {
+        guard let image = UIImage(data: data) else { return (0, 0) }
+        if let cgImage = image.cgImage {
+            return (cgImage.width, cgImage.height)
+        }
+        return (Int(image.size.width * image.scale), Int(image.size.height * image.scale))
+    }
+
+    /// Renders at exact target pixel dimensions (`scale = 1` overrides device
+    /// 2x/3x screen scale) and encodes as PNG, eliminating legacy fixed-size or
+    /// 80%-scaled artifacts. Matches upstream rule: output is always PNG, never
+    /// JPEG.
+    private static func renderPNG(image: UIImage, pixelWidth: Int, pixelHeight: Int) throws -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: pixelWidth, height: pixelHeight),
+            format: format
+        )
+        let output = renderer.image { _ in
+            image.draw(in: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        }
+        guard let data = output.pngData(), KPZKeypadCore.isValidPNGHeader(data) else {
+            throw KeypadThemeError.writeFailed
+        }
+        return data
+    }
+
+    private static func candidatePrefixes(existingNames: [String], savedPrefix: String) -> [String] {
+        let discovered: [String] = existingNames.compactMap { name in
+            guard let parsed = KPZKeypadCore.parseDialerKeyToken(name) else { return nil }
+            return parsed.prefix
+        }
+        return KPZKeypadCore.candidatePrefixes(
+            discovered: discovered,
+            preferredLanguages: Locale.preferredLanguages,
+            savedPrefix: savedPrefix
+        )
+    }
+
+    private static func resolve() throws -> (container: URL, directory: URL, regCode: String, grant: Int64) {
         let container: String
         if let resolved = ContainerStore.resolveAppContainerPath(bundleID: bundleID),
            ContainerStore.isApplicationContainerPath(resolved) {
@@ -192,31 +327,41 @@ enum KeypadThemeService {
         if grant < 0, SandboxAccess.backend != .kernel {
             throw KeypadThemeError.accessDenied
         }
+        let containerURL = URL(fileURLWithPath: container, isDirectory: true)
 
-        let caches = URL(fileURLWithPath: container, isDirectory: true)
-            .appendingPathComponent("Library/Caches", isDirectory: true)
-        let entries = (try? FileManager.default.contentsOfDirectory(
-            at: caches,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        )) ?? []
-        let telephony = entries
-            .filter { $0.lastPathComponent.hasPrefix("TelephonyUI-") }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
-            .first
-        guard let telephony else {
+        do {
+            let cachesURL = containerURL.appendingPathComponent("Library/Caches", isDirectory: true)
+            let cacheEntries = (try? FileManager.default.contentsOfDirectory(
+                at: cachesURL,
+                includingPropertiesForKeys: [URLResourceKey.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            var directoryNames: [String] = []
+            for entry in cacheEntries {
+                guard entry.lastPathComponent.hasPrefix(KPZKeypadCore.telephonyDirectoryPrefix) else { continue }
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: entry.path, isDirectory: &isDir), isDir.boolValue else { continue }
+                directoryNames.append(entry.lastPathComponent)
+            }
+
+            guard let chosenName = KPZKeypadCore.preferredTelephonyDirectoryName(in: directoryNames) else {
+                throw KeypadThemeError.telephonyCacheUnavailable
+            }
+            let directory = cachesURL.appendingPathComponent(chosenName)
+
+            let existingNames = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+            let discovered = existingNames.compactMap { KPZKeypadCore.parseDialerKeyToken($0)?.prefix }
+            let uniqueDiscovered = discovered.reduce(into: [String]()) { acc, item in
+                if !acc.contains(item) { acc.append(item) }
+            }
+            let regCode = uniqueDiscovered.first ?? "other"
+            return (containerURL, directory, regCode, grant)
+        } catch let error as KeypadThemeError {
+            if grant >= 0 { SandboxAccess.release(grant) }
+            throw error
+        } catch {
             if grant >= 0 { SandboxAccess.release(grant) }
             throw KeypadThemeError.telephonyCacheUnavailable
         }
-
-        let files = (try? FileManager.default.contentsOfDirectory(
-            at: telephony,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        )) ?? []
-        let regCode = files.first
-            .flatMap { $0.lastPathComponent.split(separator: "-").first.map(String.init) }
-            ?? "other"
-        return (container, telephony, regCode, grant)
     }
 }

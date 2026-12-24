@@ -1499,6 +1499,7 @@ struct FileBrowserView: View {
         case .readOnlyDenied: key = "browser.error_read_only"
         case .protectedPath: key = "browser.error_protected_path"
         case .sqliteSidecarStandalone: key = "browser.error_sqlite_family"
+        case .databaseBusy: key = "browser.error_database_busy"
         }
         return language.text(key)
     }

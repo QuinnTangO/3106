@@ -26,6 +26,7 @@ enum FileManagerOperationError: Error, Equatable, LocalizedError {
     case readOnlyDenied
     case protectedPath
     case sqliteSidecarStandalone
+    case databaseBusy
 
     var errorDescription: String? {
         switch self {
@@ -53,6 +54,7 @@ enum FileManagerOperationError: Error, Equatable, LocalizedError {
         case .readOnlyDenied: return "browser.error_read_only"
         case .protectedPath: return "browser.error_protected_path"
         case .sqliteSidecarStandalone: return "browser.error_sqlite_family"
+        case .databaseBusy: return NSLocalizedString("avx.error.databaseBusy", value: "The database is currently in use by an app. Quit the app before modifying, replacing, or deleting its database files.", comment: "Active SQLite database lock")
         }
     }
 }
@@ -226,6 +228,21 @@ enum FileManagerService {
         fileManager: FileManager = .default,
         readOnly: Bool = false
     ) throws -> URL {
+        let requestedDestination = sourceURL.deletingLastPathComponent()
+            .appendingPathComponent(rawName.trimmingCharacters(in: .whitespacesAndNewlines)).path
+        return try withSQLiteWriteLocks(paths: [sourceURL.path, requestedDestination]) {
+            try renameItemUnlocked(
+                at: sourceURL, to: rawName, fileManager: fileManager, readOnly: readOnly
+            )
+        }
+    }
+
+    private static func renameItemUnlocked(
+        at sourceURL: URL,
+        to rawName: String,
+        fileManager: FileManager = .default,
+        readOnly: Bool = false
+    ) throws -> URL {
         let sourcePath = sourceURL.standardizedFileURL.path
         try guardAllowedWrite(path: sourcePath, readOnly: readOnly, mutatingFolder: true)
         var sourceStat = stat()
@@ -271,6 +288,16 @@ enum FileManagerService {
         fileManager: FileManager = .default,
         readOnly: Bool = false
     ) throws {
+        try withSQLiteWriteLocks(paths: [itemURL.path]) {
+            try deleteItemUnlocked(at: itemURL, fileManager: fileManager, readOnly: readOnly)
+        }
+    }
+
+    private static func deleteItemUnlocked(
+        at itemURL: URL,
+        fileManager: FileManager = .default,
+        readOnly: Bool = false
+    ) throws {
         let itemPath = itemURL.standardizedFileURL.path
         try guardAllowedWrite(path: itemPath, readOnly: readOnly, mutatingFolder: true)
         var itemStat = stat()
@@ -305,6 +332,28 @@ enum FileManagerService {
     }
 
     static func transferItem(
+        at sourceURL: URL,
+        into directoryURL: URL,
+        mode: FileTransferMode,
+        conflictPolicy: FileConflictPolicy,
+        fileManager: FileManager = .default,
+        readOnly: Bool = false
+    ) throws -> FileTransferResult {
+        let requestedDestination = directoryURL
+            .appendingPathComponent(sourceURL.lastPathComponent).path
+        return try withSQLiteWriteLocks(paths: [sourceURL.path, requestedDestination]) {
+            try transferItemUnlocked(
+                at: sourceURL,
+                into: directoryURL,
+                mode: mode,
+                conflictPolicy: conflictPolicy,
+                fileManager: fileManager,
+                readOnly: readOnly
+            )
+        }
+    }
+
+    private static func transferItemUnlocked(
         at sourceURL: URL,
         into directoryURL: URL,
         mode: FileTransferMode,
@@ -374,6 +423,7 @@ enum FileManagerService {
             destination = requestedDestination
             replacing = false
         }
+        try guardAllowedWrite(path: destination.path, readOnly: readOnly)
 
         if mode == .move, SQLiteSidecarPolicy.isFamilyMember(path: source.path) {
             guard SQLiteSidecarPolicy.groupRootPath(for: source.path) == nil else {
@@ -483,6 +533,26 @@ enum FileManagerService {
         fileManager: FileManager = .default,
         readOnly: Bool = false
     ) throws -> FileImportResult {
+        let destinationPath = directoryURL
+            .appendingPathComponent(sourceURL.lastPathComponent).path
+        return try withSQLiteWriteLocks(paths: [destinationPath]) {
+            try importFileUnlocked(
+                sourceURL,
+                into: directoryURL,
+                replaceExisting: replaceExisting,
+                fileManager: fileManager,
+                readOnly: readOnly
+            )
+        }
+    }
+
+    private static func importFileUnlocked(
+        _ sourceURL: URL,
+        into directoryURL: URL,
+        replaceExisting: Bool,
+        fileManager: FileManager = .default,
+        readOnly: Bool = false
+    ) throws -> FileImportResult {
         try guardAllowedWrite(path: directoryURL.path, readOnly: readOnly)
         let sourceValues = try values(
             for: sourceURL,
@@ -500,6 +570,7 @@ enum FileManagerService {
             in: directoryURL,
             fileManager: fileManager
         )
+        try guardAllowedWrite(path: destinationURL.path, readOnly: readOnly)
         if fileManager.fileExists(atPath: destinationURL.path) {
             guard replaceExisting else {
                 throw FileManagerOperationError.itemAlreadyExists
@@ -877,18 +948,69 @@ enum FileManagerService {
         }
     }
 
+    private struct ItemAttributes {
+        let isDirectory: Bool?
+        let isSymbolicLink: Bool?
+        let fileSize: Int?
+    }
+
+    /// One lstat(2) supplies type and size together instead of fileExists +
+    /// resourceValues (two syscalls plus Obj-C bridging per item).
     private static func values(
         for url: URL,
         missingError: FileManagerOperationError,
         fileManager: FileManager
-    ) throws -> URLResourceValues {
-        guard fileManager.fileExists(atPath: url.path) else { throw missingError }
-        do {
-            return try url.resourceValues(
-                forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
-            )
-        } catch {
-            throw missingError
+    ) throws -> ItemAttributes {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw missingError }
+        let kind = info.st_mode & S_IFMT
+        return ItemAttributes(
+            isDirectory: kind == S_IFDIR,
+            isSymbolicLink: kind == S_IFLNK,
+            fileSize: kind == S_IFREG ? Int(clamping: info.st_size) : nil
+        )
+    }
+
+    /// Single-pass directory listing for large folders: one readdir stream and
+    /// one non-following stat per child, then a single in-memory sort. Does not
+    /// change any existing public return type.
+    static func listDirectoryEntries(
+        at directoryURL: URL,
+        fileManager: FileManager = .default
+    ) throws -> [FileEntry] {
+        try validateDirectory(directoryURL, fileManager: fileManager)
+        guard let directory = opendir(directoryURL.path) else {
+            throw FileManagerOperationError.sourceMissing
+        }
+        defer { closedir(directory) }
+        let descriptor = dirfd(directory)
+        var entries: [FileEntry] = []
+        while let rawEntry = readdir(directory) {
+            var nameBuffer = rawEntry.pointee.d_name
+            let name = withUnsafePointer(to: &nameBuffer) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            var info = stat()
+            guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+            let kind = info.st_mode & S_IFMT
+            guard kind == S_IFREG || kind == S_IFDIR || kind == S_IFLNK else { continue }
+            let path = (directoryURL.path as NSString).appendingPathComponent(name)
+            let seconds = TimeInterval(info.st_mtimespec.tv_sec)
+                + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+            entries.append(FileEntry(
+                name: name,
+                path: path,
+                isDirectory: kind == S_IFDIR,
+                size: kind == S_IFREG ? Int64(clamping: info.st_size) : 0,
+                modifiedAt: Date(timeIntervalSince1970: seconds)
+            ))
+        }
+        return entries.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
     }
 
@@ -944,17 +1066,66 @@ enum FileManagerService {
     /// canonicalized spelling against `FileEditSafetyPolicy.blockedReason`,
     /// protects container structure roots / 3106 backup roots from folder
     /// rename/move/delete, and enforces `readOnly` on every mutating entry.
+    /// Acquires non-blocking exclusive flock guards on existing SQLite main
+    /// databases associated with the supplied paths and holds them through body.
+    private static func withSQLiteWriteLocks<T>(
+        paths: [String],
+        body: () throws -> T
+    ) throws -> T {
+        var mainPaths = Set<String>()
+        for path in paths {
+            let standardized = (path as NSString).standardizingPath
+            if let groupMain = SQLiteSidecarPolicy.groupRootPath(for: standardized) {
+                mainPaths.insert(groupMain)
+            } else if SQLiteSidecarPolicy.isSQLiteDatabaseFile(path: standardized) {
+                mainPaths.insert(standardized)
+            }
+        }
+        guard !mainPaths.isEmpty else { return try body() }
+
+        var descriptors: [Int32] = []
+        defer {
+            for descriptor in descriptors.reversed() {
+                _ = flock(descriptor, LOCK_UN)
+                close(descriptor)
+            }
+        }
+        for mainPath in mainPaths.sorted() {
+            var info = stat()
+            guard lstat(mainPath, &info) == 0,
+                  (info.st_mode & S_IFMT) == S_IFREG else { continue }
+            let descriptor = open(mainPath, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+            guard descriptor >= 0 else { continue }
+            if flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+                let code = errno
+                close(descriptor)
+                if code == EWOULDBLOCK || code == EAGAIN {
+                    throw FileManagerOperationError.databaseBusy
+                }
+                continue
+            }
+            descriptors.append(descriptor)
+        }
+        return try body()
+    }
+
     static func guardAllowedWrite(
         path: String,
         readOnly: Bool,
         mutatingFolder: Bool = false
     ) throws {
         guard !readOnly else { throw FileManagerOperationError.readOnlyDenied }
+        guard !AVXVaultCore.isProtectedContainerMetadataPath(path) else {
+            throw FileManagerOperationError.protectedPath
+        }
         guard FileEditSafetyPolicy.blockedReason(for: path) == nil else {
             throw FileManagerOperationError.protectedPath
         }
         let canonical = FileEditSafetyPolicy.canonicalizedPath(path)
         if canonical != path {
+            guard !AVXVaultCore.isProtectedContainerMetadataPath(canonical) else {
+                throw FileManagerOperationError.protectedPath
+            }
             guard FileEditSafetyPolicy.blockedReason(for: canonical) == nil else {
                 throw FileManagerOperationError.protectedPath
             }

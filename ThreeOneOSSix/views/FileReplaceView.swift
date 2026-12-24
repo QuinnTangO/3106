@@ -290,7 +290,7 @@ struct FileReplaceView: View {
                 }
             }
         } header: {
-            Label(language.text("filereplace.replacement_header"), systemImage: "arrowshape.replace.forward")
+            Label(language.text("filereplace.replacement_header"), systemImage: "arrow.triangle.2.circlepath")
         } footer: {
             Text(language.text("filereplace.replacement_footer"))
         }
@@ -341,7 +341,7 @@ struct FileReplaceView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Image(systemName: record.operation == .delete
-                              ? "trash" : record.operation == .writeNew ? "plus.square" : "arrowshape.replace.forward")
+                              ? "trash" : record.operation == .writeNew ? "plus.square" : "arrow.triangle.2.circlepath")
                             .font(.caption2)
                             .foregroundStyle(record.operation == .delete ? .red : AppTheme.accent)
                         Text("\(record.appName) · \(language.text("filereplace.op.\(record.operation.rawValue)"))")

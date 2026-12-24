@@ -22,6 +22,8 @@ struct AdCacheBlockerView: View {
     @State private var whitelistRulesCount = 0
     @State private var activeAlert: AdLockAlert?
     @State private var hasLoaded = false
+    @State private var isSyncingCustomRules = false
+    @State private var needsDeferredCustomSync = false
 
     /// Routes the two alert sources through one binding. SwiftUI only
     /// guarantees one `.alert` per view hierarchy; stacking two modifiers
@@ -137,7 +139,9 @@ struct AdCacheBlockerView: View {
             }
         }
         .sheet(isPresented: $showAddCustomSheet) {
-            AddAdCustomPathSheet { rescan() }
+            AddAdCustomPathSheet {
+                syncCustomRulesIncrementally(refreshExistingCustomDiskState: false)
+            }
         }
         .sheet(isPresented: $showWhitelistSheet) {
             NavigationStack {
@@ -163,11 +167,17 @@ struct AdCacheBlockerView: View {
             rescan()
         }
         .onReceive(NotificationCenter.default.publisher(for: .adLockWhitelistDidChange)) { _ in
+            // In-memory O(n) flag & count recompute — whitelist toggles NEVER
+            // trigger a disk or sandbox rescan.
             whitelistRulesCount = AdLockWhitelistStore.shared.rulesSnapshot().count
-            if !isScanning && !isOperating { rescan() }
+            allEntries = AdLockService.recomputingWhitelistFlags(entries: allEntries)
         }
         .onReceive(NotificationCenter.default.publisher(for: .adLockCustomPathsDidChange)) { _ in
-            if !isScanning && !isOperating { rescan() }
+            if !isScanning && !isOperating {
+                syncCustomRulesIncrementally(refreshExistingCustomDiskState: false)
+            } else {
+                needsDeferredCustomSync = true
+            }
         }
     }
 
@@ -647,6 +657,26 @@ struct AdCacheBlockerView: View {
             }
             .disabled(isOperating)
         }
+
+        // ASX entry links: smart ad sniffer and deep app slimming.
+        ToolbarItem(placement: .navigationBarTrailing) {
+            Menu {
+                NavigationLink {
+                    ASXAdSnifferView()
+                } label: {
+                    Label(language.text("asx.entry.sniffer"), systemImage: "magnifyingglass")
+                }
+
+                NavigationLink {
+                    ASXDeepSlimmingView()
+                } label: {
+                    Label(language.text("asx.entry.slimming"), systemImage: "internaldrive")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .accessibilityLabel(Text(language.text("asx.toolbar.more_tools")))
+            }
+        }
     }
 
     // MARK: - Scan
@@ -676,11 +706,20 @@ struct AdCacheBlockerView: View {
                 scanCompletedCount = snapshot.scannedContainers
                 scanTotalCount = snapshot.scannedContainers
                 whitelistRulesCount = AdLockWhitelistStore.shared.rulesSnapshot().count
-                if snapshot.cancelled {
+                if snapshot.abortedDueToXPCInterruption {
+                    notice = AdLockNotice(
+                        title: language.text("asx.alert.interrupted_title"),
+                        message: language.text("sandbox.error.xpc_interrupted_4097")
+                    )
+                } else if snapshot.cancelled {
                     notice = AdLockNotice(
                         title: language.text("adlock.scan_cancelled_title"),
                         message: language.text("adlock.scan_cancelled_message")
                     )
+                }
+                if needsDeferredCustomSync {
+                    needsDeferredCustomSync = false
+                    syncCustomRulesIncrementally(refreshExistingCustomDiskState: false)
                 }
             }
         }
@@ -873,7 +912,48 @@ struct AdCacheBlockerView: View {
 
     private func removeCustom(_ item: AdLockItem) {
         AdLockCustomWatchStore.shared.remove(fullPath: item.fullPath)
-        rescan()
+        // Optimistic local removal; notification handler also merges incrementally.
+        allEntries = allEntries.compactMap { entry in
+            let kept = entry.items.filter { $0.id != item.id }
+            return kept.count == entry.items.count ? entry : entry.replacingItems(kept)
+        }
+        syncCustomRulesIncrementally(refreshExistingCustomDiskState: false)
+    }
+
+    private func syncCustomRulesIncrementally(refreshExistingCustomDiskState: Bool) {
+        guard hasLoaded else { return }
+        if isScanning || isOperating {
+            needsDeferredCustomSync = true
+            return
+        }
+        guard !isSyncingCustomRules else {
+            needsDeferredCustomSync = true
+            return
+        }
+
+        isSyncingCustomRules = true
+        let snapshot = allEntries
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = AdLockService.syncCustomRulesIncrementally(
+                currentEntries: snapshot,
+                refreshExistingCustomDiskState: refreshExistingCustomDiskState
+            )
+            DispatchQueue.main.async {
+                allEntries = result.entries
+                whitelistRulesCount = AdLockWhitelistStore.shared.rulesSnapshot().count
+                isSyncingCustomRules = false
+                if result.abortedDueToXPCInterruption {
+                    notice = AdLockNotice(
+                        title: language.text("asx.alert.interrupted_title"),
+                        message: language.text("sandbox.error.xpc_interrupted_4097")
+                    )
+                }
+                if needsDeferredCustomSync {
+                    needsDeferredCustomSync = false
+                    syncCustomRulesIncrementally(refreshExistingCustomDiskState: false)
+                }
+            }
+        }
     }
 
     private func replace(_ entry: AdLockAppEntry) {

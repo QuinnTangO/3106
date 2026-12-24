@@ -666,4 +666,5 @@ func runExtraTests_errorCodes() {
     expect(GrantRetry.failureKey(for: -9) == "sandbox.error.token_read_only", "-9 stays token_read_only")
     expect(GrantRetry.failureKey(for: -12) == "sandbox.error.swap_busy", "-12 maps to swap_busy")
     expect(GrantRetry.failureKey(for: -13) == "sandbox.error.swap_recovery_failed", "-13 maps to swap_recovery_failed")
+    expect(GrantRetry.failureKey(for: -4097) == "sandbox.error.xpc_interrupted_4097", "-4097 maps to xpc_interrupted_4097")
 }

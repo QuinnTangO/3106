@@ -103,6 +103,7 @@ enum GrantRetry {
         case -9: return "sandbox.error.token_read_only"
         case -12: return "sandbox.error.swap_busy"
         case -13: return "sandbox.error.swap_recovery_failed"
+        case -4097: return "sandbox.error.xpc_interrupted_4097"
         case -254: return "sandbox.error.lstat_denied"
         default: return "sandbox.error.unknown"
         }

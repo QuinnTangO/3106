@@ -31,6 +31,7 @@ struct GestaltRegionView: View {
             BackendNoticeBanner(unavailableKey: "backend.notice.region")
             snapshotSection
             switchRegionSection
+            regionCodeOnlySection
             nativeSection
             experimentalSection
         }
@@ -126,6 +127,31 @@ struct GestaltRegionView: View {
     }
 
     // MARK: - Sections
+
+    /// Country-code-only switch (Erosion `Region Code LL Only`): toggling this
+    /// row is the ONLY trigger for `applyRegionCodeOnly`. The binding getter is
+    /// read-only (`snapshot.country` / `RegionCode`), so merely viewing or
+    /// refreshing the page never writes the MG cache.
+    private var regionCodeOnlySection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { snapshot?.country == "LL" },
+                set: { newValue in applyRegionCodeOnly(newValue) }
+            )) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(language.text("kpz.region_code_only.title"))
+                        .font(.body)
+                    Text(language.text("kpz.region_code_only.subtitle"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .disabled(isBusy || snapshot == nil)
+            .padding(.vertical, 4)
+        }
+    }
+
 
     private var snapshotSection: some View {
         Section {
@@ -240,6 +266,26 @@ struct GestaltRegionView: View {
     }
 
     // MARK: - Actions
+
+    private func applyRegionCodeOnly(_ enable: Bool) {
+        guard !isBusy else { return }
+        isBusy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try GestaltRegionService.applyRegionCodeOnly(enable: enable)
+                DispatchQueue.main.async {
+                    isBusy = false
+                    activeAlert = .message(language.text("kpz.region_code_only.applied"))
+                    reload()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    isBusy = false
+                    activeAlert = .message(language.errorText(error))
+                }
+            }
+        }
+    }
 
     private func reload() {
         isBusy = true

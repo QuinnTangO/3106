@@ -159,6 +159,11 @@ final class WiFiShareConnection {
         head += "Content-Type: \(contentType)\r\n"
         head += "Content-Length: \(length)\r\n"
         head += "Cache-Control: no-store\r\n"
+        for line in WiFiSharePolicy.securityHeaderLines(
+            forHTML: contentType.lowercased().hasPrefix("text/html")
+        ) {
+            head += "\(line)\r\n"
+        }
         head += "Connection: close\r\n"
         for (key, value) in extraHeaders {
             head += "\(key): \(value)\r\n"

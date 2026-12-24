@@ -14,6 +14,12 @@ struct KeypadThemeView: View {
     @State private var showApplyConfirmation = false
     @State private var showResetConfirmation = false
     @State private var notice: KeypadNotice?
+    @State private var selectedTab: ContentTab = .phone
+
+    private enum ContentTab {
+        case phone
+        case lockScreen
+    }
 
     private struct KeypadNotice: Identifiable {
         let id = UUID()
@@ -27,6 +33,32 @@ struct KeypadThemeView: View {
     )
 
     var body: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $selectedTab) {
+                Text(language.text("klx.segment.phone")).tag(ContentTab.phone)
+                Text(language.text("klx.segment.lockscreen")).tag(ContentTab.lockScreen)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            if selectedTab == .phone {
+                phoneThemeContent
+            } else {
+                KLXLockScreenKeypadView()
+            }
+        }
+        .navigationTitle(
+            selectedTab == .phone
+                ? language.text("keypad.title")
+                : language.text("klx.segment.lockscreen")
+        )
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var phoneThemeContent: some View {
         Form {
             Section {
                 Text(language.text("keypad.safety"))
@@ -93,8 +125,6 @@ struct KeypadThemeView: View {
                 }
             }
         }
-        .navigationTitle(language.text("keypad.title"))
-        .navigationBarTitleDisplayMode(.inline)
         .onAppear(perform: load)
         .sheet(isPresented: $showImporter) {
             FileDocumentPicker(

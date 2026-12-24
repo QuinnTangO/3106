@@ -185,7 +185,8 @@ enum AdLockPolicy {
            leaf.lowercased().hasSuffix(".plist") {
             return .rejected(.mainPreferences)
         }
-        if AdLockCatalog.forbiddenCustomNames.contains(leaf.lowercased()) {
+        if AdLockCatalog.forbiddenCustomNames.contains(leaf.lowercased()) ||
+            AdLockCatalog.isProtectedOuterCacheDirectory(leaf) {
             return .rejected(.forbiddenName)
         }
         if !isDirectory && leaf.lowercased().hasSuffix(".app") {

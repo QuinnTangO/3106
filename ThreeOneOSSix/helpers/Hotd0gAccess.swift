@@ -8,7 +8,29 @@ enum Hotd0gPathPolicy {
     static let containersRoot = "/private/var/mobile/Containers"
     static let mediaRoot = "/private/var/mobile/Media"
     static let libraryRoot = "/private/var/mobile/Library"
+    static let mobileRoot = "/private/var/mobile"
     static let allowedRoots = [containersRoot, mediaRoot, libraryRoot]
+
+    /// Non-container paths under /private/var/mobile/... that local-swap can
+    /// serve without root-level blanket grants (never MobileGestalt itself).
+    static func isLocalSwapOnlyPath(_ raw: String) -> Bool {
+        let p = canonicalPrivatePath(raw)
+        guard p != mobileRoot, isUnderRoot(p, root: mobileRoot) else { return false }
+        guard !isUnderRoot(p, root: "/private/var/mobile/Library/MobileGestalt") else { return false }
+        return true
+    }
+
+    /// Deterministic route order (pure, unit-testable): local-swap first for
+    /// Library/non-container paths, verified photos for Containers/Media with
+    /// local-swap as a middle fallback.
+    static func routePlan(category: String) -> [String] {
+        switch category {
+        case "library": return ["local-swap", "photos", "fid", "bookmark"]
+        case "containers": return ["photos", "local-swap", "fid", "bookmark"]
+        case "media": return ["photos", "local-swap", "fid", "bookmark"]
+        default: return ["local-swap"]
+        }
+    }
 
     /// Lexical canonicalization: maps `/var` to `/private/var`, folds `.` and
     /// `..` BEFORE any root/prefix check (so `..` escapes are decided on the
@@ -58,6 +80,10 @@ enum Hotd0gPathPolicy {
         return rootCategory(for: raw) != "none"
     }
 
+    static func allowsGrant(_ raw: String) -> Bool {
+        return isSupportedGrantPath(raw) || isLocalSwapOnlyPath(raw)
+    }
+
     /// Non-container Library/Media paths that worse_query's class-7 group
     /// Caches token cannot cover but hotd0g can reach.
     static func isNonContainerLibraryOrMedia(_ raw: String) -> Bool {
@@ -89,6 +115,10 @@ enum Hotd0gAccess {
     /// extensions apply process-wide; only excess over this cap is LRU-evicted
     /// (open fds are unaffected by release), so normal working sets never churn.
     private static let maxTrackedRealHandles = 96
+    /// Returned when VoiceShortcuts XPC is interrupted/invalidated (4097);
+    /// outside GrantRetry's -1...-13 range to never collide with token codes.
+    static let xpcInterruptedCode: Int64 = -4097
+    private static var xpcCooldownUntil: Date? = nil
 
     private struct Entry {
         let handle: Int64
@@ -128,6 +158,23 @@ enum Hotd0gAccess {
     /// One-line status for the diagnostics export. Uses the shim's live
     /// connection state (never a stale Swift boolean), reports the number of
     /// tracked real handles, root category and last failure stage/error.
+    /// True when XPC is currently interrupted or inside the cooldown window.
+    static func isXPCInterruptedActive() -> Bool {
+        if hd_xpc_interrupted() { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        if let until = xpcCooldownUntil, until.timeIntervalSinceNow > 0 { return true }
+        return false
+    }
+
+    /// Explicit user-triggered recovery: clear cooldown and reset connection.
+    static func resetConnectionForManualRetry() {
+        lock.lock()
+        xpcCooldownUntil = nil
+        lock.unlock()
+        hd_reset_connection()
+    }
+
     static func diagnosticLine() -> String {
         let live = hd_connection_state() == 1
         lock.lock()
@@ -174,6 +221,7 @@ enum Hotd0gAccess {
         let result = connectInternal()
         lock.lock()
         connected = result.ok
+        if result.ok { xpcCooldownUntil = nil }
         if !result.ok { lastFailureSummary = result.detail }
         lock.unlock()
         if result.ok {
@@ -212,11 +260,17 @@ enum Hotd0gAccess {
         lastGrantRoot = category
         connected = hd_connection_state() == 1
 
-        guard category != "none" else {
+        guard Hotd0gPathPolicy.allowsGrant(p) else {
             let msg = "unsupported-root path=\(shortSummary(p, limit: 60))"
             lastFailureSummary = msg
             log("hotd0g: grant refused \(msg)")
             return -3
+        }
+
+        if let until = xpcCooldownUntil, until.timeIntervalSinceNow > 0 {
+            lastFailureSummary = "xpc-interrupted cooldown"
+            log("hotd0g: grant short-circuited during XPC interruption cooldown")
+            return xpcInterruptedCode
         }
 
         // Cached entry reuse: mode must satisfy the request (a read-only cached
@@ -265,21 +319,42 @@ enum Hotd0gAccess {
     private static func grantUncachedVerified(path p: String, writable: Bool)
         -> (handle: Int64?, handleValue: Int64, code: Int64, summary: String)
     {
-        // Photos whitelist now covers Containers, Media and Library; fid and
-        // bookmark are verified fallbacks for every supported root (routes
-        // that fail or fail `verify` release their handle and fall through).
-        let routes: [(name: String, call: (String) -> [String: Any])] = [
-            ("photos", { dictionary(hd_photos_grant($0)) }),
-            ("fid", { dictionary(hd_fid_grant($0)) }),
-            ("bookmark", { dictionary(hd_grant($0)) }),
+        let table: [String: (String) -> [String: Any]] = [
+            "local-swap": { dictionary(hd_local_carrier_grant($0)) },
+            "photos": { dictionary(hd_photos_grant($0)) },
+            "fid": { dictionary(hd_fid_grant($0)) },
+            "bookmark": { dictionary(hd_grant($0)) },
         ]
+        let category = Hotd0gPathPolicy.rootCategory(for: p)
+        let routeNames = Hotd0gPathPolicy.routePlan(category: category)
+        let routes: [(name: String, call: (String) -> [String: Any])] = routeNames.compactMap { name in
+            guard let call = table[name] else { return nil }
+            return (name: name, call: call)
+        }
 
         var sawVerifyFailure = false
         var sawNonConnectRouteFailure = false
         var lastSummary = "no route attempted"
 
         for route in routes {
+            if hd_xpc_interrupted() {
+                xpcCooldownUntil = Date().addingTimeInterval(20)
+                lastFailureSummary = "xpc-interrupted: fast-fail before \(route.name)"
+                connected = false
+                return (handle: nil, handleValue: -1, code: xpcInterruptedCode, summary: lastFailureSummary)
+            }
             let r = route.call(p)
+            let xpcFlag = boolValue(r["xpcInterrupted"])
+            let errProbe = "\(r["error"] ?? r["detail"] ?? "")".lowercased()
+            if xpcFlag || errProbe.contains("4097") || (hd_xpc_interrupted() && errProbe.contains("interrupted")) {
+                let h = int64Value(r["handle"], fallback: -1)
+                if h >= 0 { releaseRealHandle(h) }
+                xpcCooldownUntil = Date().addingTimeInterval(20)
+                lastFailureSummary = "xpc-interrupted at \(route.name): \(shortSummary(errProbe))"
+                connected = false
+                log("hotd0g: \(lastFailureSummary)")
+                return (handle: nil, handleValue: -1, code: xpcInterruptedCode, summary: lastFailureSummary)
+            }
             let ok = boolValue(r["ok"])
             let handle = int64Value(r["handle"], fallback: -1)
             let stage = "\(r["stage"] ?? "")"

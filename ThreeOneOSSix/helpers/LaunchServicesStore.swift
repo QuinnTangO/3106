@@ -95,7 +95,7 @@ enum LaunchServicesStore {
     private static let maxBundleRecords = 100_000
     private static let maxDecodedStrings = 200_000
     private static let maxDecodedStringBytes = 8 * 1024 * 1024
-    private static let maxRecordSize = 0x25c
+    private static let maxRecordSize = 0x260
     private static let maxStringLength = 0x800
 
     private struct Layout {
@@ -161,7 +161,36 @@ enum LaunchServicesStore {
         Layout(label: "27.3c", bundleSize: 0x25c, bundleID: 0x18, container: 0x70,
                name: 0x74, displayName: 0x7c, bundlePath: 0x00,
                pluginSize: 0x120, pluginBundleID: 0x0c, pluginContainer: 0x5c),
+        // Confirmed iOS 27.3 CSStore2 layouts from Erosion CSStoreResolver
+        // (v1.0.12 layout table, cross-checked with WQ Files 0.9.75 release
+        // 24C69: app 0x260, plugin 0x0f4, container ref at body +0x6c).
+        // Appended so every earlier candidate keeps its tie-break order.
+        // b/c labels carry "-confirmed" because old unconfirmed guesses above
+        // already occupy 27.3b/27.3c.
+        Layout(label: "27.3b-confirmed", bundleSize: 0x25c, bundleID: 0x0c, container: 0x6c,
+               name: 0x70, displayName: 0x78, bundlePath: 0x00,
+               pluginSize: 0x134, pluginBundleID: 0x04, pluginContainer: 0x58),
+        Layout(label: "27.3c-confirmed", bundleSize: 0x25c, bundleID: 0x0c, container: 0x6c,
+               name: 0x70, displayName: 0x78, bundlePath: 0x00,
+               pluginSize: 0x0f0, pluginBundleID: 0x00, pluginContainer: 0x6c),
+        Layout(label: "27.3d", bundleSize: 0x25c, bundleID: 0x0c, container: 0x6c,
+               name: 0x70, displayName: 0x78, bundlePath: 0x00,
+               pluginSize: 0x0f0, pluginBundleID: 0x04, pluginContainer: 0x6c),
+        Layout(label: "27.3s", bundleSize: 0x260, bundleID: 0x0c, container: 0x6c,
+               name: 0x70, displayName: 0x78, bundlePath: 0x00,
+               pluginSize: 0x0f4, pluginBundleID: 0x0c, pluginContainer: 0x6c),
+        Layout(label: "27.3r", bundleSize: 0x260, bundleID: 0x0c, container: 0x6c,
+               name: 0x70, displayName: 0x78, bundlePath: 0x00,
+               pluginSize: 0x134, pluginBundleID: 0x04, pluginContainer: 0x58),
+        Layout(label: "27.3t", bundleSize: 0x260, bundleID: 0x0c, container: 0x6c,
+               name: 0x70, displayName: 0x78, bundlePath: 0x00,
+               pluginSize: 0x0f4, pluginBundleID: 0x04, pluginContainer: 0x6c),
     ]
+
+    /// Internal pure view for layout-table diagnostics and harness tests.
+    static var candidateLayoutLabels: [String] {
+        layouts.map { $0.label }
+    }
 
     static func parse(_ data: Data) -> LaunchServicesSnapshot? {
         guard data.count >= minimumStoreBytes,
