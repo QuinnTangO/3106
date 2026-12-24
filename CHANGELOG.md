@@ -2,7 +2,7 @@
 
 All notable user-facing changes are documented in this file.
 
-## [Unreleased]
+## [3.2.13 (42)] - 2026-12-24
 
 ### Added
 
@@ -59,7 +59,7 @@ All notable user-facing changes are documented in this file.
 - `bash Tests/run_migration_tests.sh`：通过（**95** 项迁移检查）；`bash Tests/run_sandbox_static_tests.sh`：通过。
 - `xcodebuild` Debug 与 Release（iOS 27.3 SDK，无签名）均构建通过，含 AppIntents 元数据导出；Release `.app` 含 `zh-Hans`/`en`/`vi`/`ko` 四个 `.lproj` 与 3 个静音音频资源。
 - 图标与菜单自查：用系统 SF Symbols 符号库逐个核验全部功能图标（修复 8 处不存在的符号名，含旧版「替换文件」与「检查更新」两处原有图标）；全局搜索目录 47 个条目 ID 全唯一、四语标题与副标题 key 100% 存在、目标页映射 100% 覆盖；移除 7 个新页面内嵌的多余 `NavigationStack` 防止双导航栈；清理普通功能说明中的第三方项目名与「可选模式」歧义文案。
-- 真机验证：本轮未执行真机测试。hotd0g `local-swap`、新增定制页与内核/系统诊断仍建议真机分阶段验证后再发正式版；版本号为测试候选 `3.2.13 (42)`（未对外发布）。
+- 正式版版本号为 `3.2.13`（build 42）。发版前已完成本机策略测试、静态护栏与包结构校验，未在本机装机实测全部机型；hotd0g 在 27.3 `24C` build 上的运行结果继续收 issue #3 真机反馈（内核链与系统配置写入已加严格白名单与回滚护栏）。
 
 ## [3.2.12 (40)] - 2026-11-27
 
