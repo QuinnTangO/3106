@@ -218,11 +218,13 @@ enum SandboxAccess {
     private static var hotd0gFallbackActive = false
     private static var fallbackReason = "none"
     private static var trackedHotd0gHandles = Set<Int64>()
+    private static var automaticFallbackNoticeText: String? = nil
 
     private static func setHotd0gFallback(active: Bool, reason: String) {
         fallbackLock.lock()
         hotd0gFallbackActive = active
         fallbackReason = reason
+        if !active { automaticFallbackNoticeText = nil }
         fallbackLock.unlock()
     }
 
@@ -243,6 +245,20 @@ enum SandboxAccess {
         fallbackLock.lock()
         defer { fallbackLock.unlock() }
         return "active=\(hotd0gFallbackActive ? "yes" : "no"), hotd0gHandles=\(trackedHotd0gHandles.count), reason=\(fallbackReason)"
+    }
+
+    private static func markAutomaticFallback(reason: String) {
+        fallbackLock.lock()
+        automaticFallbackNoticeText = reason
+        fallbackLock.unlock()
+    }
+
+    /// Non-nil when a grant in this session had to fall back from worse_query
+    /// to hotd0g — drives the user-visible route notice in Cleaner / Unlock UI.
+    static var automaticFallbackNotice: String? {
+        fallbackLock.lock()
+        defer { fallbackLock.unlock() }
+        return automaticFallbackNoticeText
     }
 
     /// Raw worse_query grant with:
@@ -311,43 +327,61 @@ enum SandboxAccess {
             handle = bad_query(&pathC, true, nil, false)
         case .worseQuery:
             let canon = Hotd0gAccess.canonicalPrivatePath(clean)
-            // If session probe already proved hotd0g works and worse_query
-            // failed, try verified hotd0g first for hotd0g-supported roots.
-            if isHotd0gFallbackActive(), Hotd0gAccess.isSupportedGrantPath(canon) {
+            let v = AppInfo.versionTuple
+            let allowsHD = ExploitSupportPolicy.allowsHotD0gFallback(
+                major: v.major, minor: v.minor, patch: v.patch,
+                build: AppInfo.cachedOSBuild
+            )
+            let hotD0gPathOK = allowsHD && ExploitSupportPolicy.isHotD0gReachablePath(canon)
+
+            // Already-proven session fallback stays preferred for reachable roots.
+            if isHotd0gFallbackActive(), hotD0gPathOK {
                 let hd = Hotd0gAccess.grant(path: canon, writable: writable)
                 if hd >= 0 {
                     noteHotd0gHandle(hd, reason: "fallback active; hotd0g grant ok")
+                    markAutomaticFallback(reason: "fallback active; hotd0g grant ok")
                     SandboxDiagnostics.record(code: hd, path: clean, backend: "hotd0g(fallback)")
                     return hd
                 }
             }
 
-            handle = worseQueryGrantRaw(path: clean, writable: writable)
-            if handle < 0 {
-                // Non-container Library/Media paths cannot be served by
-                // worse_query's class-7 group Caches token; also fall back on
-                // hotd0g-capable devices / active fallback sessions. Fallback
-                // NEVER triggers a Caches reset and verifies via hotd0g's own
-                // open/write probe before returning >= 0.
-                let nonContainer = Hotd0gAccess.isNonContainerLibraryOrMedia(canon)
-                let supportsHD = ExploitSupportPolicy.supportsHotD0g(
-                    major: AppInfo.versionTuple.major,
-                    minor: AppInfo.versionTuple.minor,
-                    patch: AppInfo.versionTuple.patch,
-                    build: AppInfo.cachedOSBuild
-                )
-                if (nonContainer || supportsHD || isHotd0gFallbackActive()),
-                   !Hotd0gAccess.isXPCInterruptedActive(),
-                   Hotd0gAccess.connect() {
+            if hotD0gPathOK && ExploitSupportPolicy.prefersHotD0gOverWorseQuery(path: canon) {
+                // Non-container Library/Media paths are refused by worse_query's
+                // class-7 group Caches query (-6): hotd0g goes first there.
+                let hdFirst = Hotd0gAccess.grant(path: canon, writable: writable)
+                if hdFirst >= 0 {
+                    noteHotd0gHandle(hdFirst, reason: "library/media hotd0g-first grant ok")
+                    markAutomaticFallback(reason: "Library/Media uses hotd0g route")
+                    SandboxDiagnostics.record(code: hdFirst, path: clean, backend: "hotd0g(library-first)")
+                    return hdFirst
+                }
+                let wqHandle = worseQueryGrantRaw(path: clean, writable: writable)
+                if wqHandle >= 0 {
+                    handle = wqHandle
+                } else {
+                    log("sandbox: library-first hotd0g failed (\(hdFirst)) and worse_query failed (\(wqHandle)) path=\(clean)")
+                    handle = (hdFirst == Hotd0gAccess.xpcInterruptedCode) ? hdFirst : wqHandle
+                }
+            } else {
+                // Legacy route first; if worse_query refuses (and it is not a
+                // transient -12 swap lock-busy), automatically fall back to
+                // hotd0g on hotd0g-reachable roots. Hotd0gAccess.grant applies
+                // its own XPC cooldown short-circuit internally.
+                handle = worseQueryGrantRaw(path: clean, writable: writable)
+                if handle < 0, handle != -12, hotD0gPathOK {
                     let hd = Hotd0gAccess.grant(path: canon, writable: writable)
                     if hd >= 0 {
                         noteHotd0gHandle(
                             hd,
                             reason: "worse_query returned \(handle); hotd0g verified grant for \(canon.prefix(80))"
                         )
+                        markAutomaticFallback(reason: "worse_query \(handle) -> hotd0g ok")
                         SandboxDiagnostics.record(code: hd, path: clean, backend: "hotd0g(fallback)")
                         return hd
                     }
+                    log("sandbox: hotd0g fallback failed after worse_query \(handle) (hotd0g \(hd)) path=\(clean)")
+                    // Surface -4097 (actionable signing/service guidance) over a
+                    // generic container refusal code like -6 / -8.
                     if hd == Hotd0gAccess.xpcInterruptedCode {
                         handle = hd
                     }

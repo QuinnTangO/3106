@@ -166,8 +166,10 @@ expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 0, b
             "27.3 non-24C build stays rejected for hotd0g")
 expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 0),
             "27.3 hotd0g without build arg must fail closed")
-expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 1, build: "24C69"),
-            "27.3.1 must be rejected even with a whitelisted hotd0g build string")
+expect(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 1, build: "24D125"),
+            "above 27.3 beta 1 (27.3.1) uses hotd0g primary per operator route policy")
+expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 1, build: ""),
+            "27.3.1 still fails closed on empty build string")
 expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 2, patch: 0, build: "24C69"),
             "27.2 stays on worse_query, not hotd0g")
 expect(ExploitSupportPolicy.isSupported(major: 27, minor: 3, patch: 0, build: "24C69"),

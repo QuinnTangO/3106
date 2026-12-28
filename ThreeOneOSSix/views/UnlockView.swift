@@ -20,6 +20,7 @@ struct UnlockView: View {
     var body: some View {
         List {
             backendSection
+            routeNoticeSection
             statusSection
             actionSection
             logSection
@@ -44,10 +45,28 @@ struct UnlockView: View {
                 Text("iOS \(AppInfo.osVersion) (\(AppInfo.osBuild))")
                     .font(.footnote.monospaced())
             }
+            LabeledContent(language.text("unlock.primary_route")) {
+                Text(RouteNoticeBuilder.shortRouteModeText(language: language))
+                    .font(.footnote)
+                    .multilineTextAlignment(.trailing)
+            }
         } header: {
             Label(language.text("unlock.title"), systemImage: "lock.open")
         } footer: {
             Text(language.text("unlock.footer"))
+        }
+    }
+
+    @ViewBuilder
+    private var routeNoticeSection: some View {
+        let card = RouteNoticeBuilder.hotD0gFailureCard(language: language)
+            ?? RouteNoticeBuilder.routeModeCard(language: language)
+        if let card {
+            Section {
+                card
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
         }
     }
 

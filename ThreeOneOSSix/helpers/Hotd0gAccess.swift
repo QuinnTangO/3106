@@ -20,16 +20,15 @@ enum Hotd0gPathPolicy {
         return true
     }
 
-    /// Deterministic route order (pure, unit-testable): local-swap first for
-    /// Library/non-container paths, verified photos for Containers/Media with
-    /// local-swap as a middle fallback.
+    /// Deterministic route order (pure, unit-testable), aligned with
+    /// Erosion-CN v1.0.19: Library uses the LocalStorage local-carrier route
+    /// (fid=<inode> first, relative traversal fallback inside the shim);
+    /// Containers/Media use PhotosFileProvider traversal; other mobile paths
+    /// use local-swap with bookmark/fid fallbacks. Photos must never be sent a
+    /// Library path — that poisoned the shared XPC connection and caused the
+    /// 27.3 "fast-fail before local-swap" report.
     static func routePlan(category: String) -> [String] {
-        switch category {
-        case "library": return ["local-swap", "photos", "fid", "bookmark"]
-        case "containers": return ["photos", "local-swap", "fid", "bookmark"]
-        case "media": return ["photos", "local-swap", "fid", "bookmark"]
-        default: return ["local-swap"]
-        }
+        ExploitSupportPolicy.hotD0gRoutePlan(category: category)
     }
 
     /// Lexical canonicalization: maps `/var` to `/private/var`, folds `.` and
@@ -167,12 +166,41 @@ enum Hotd0gAccess {
         return false
     }
 
+    /// Non-blocking XPC interruption check for UI main-thread rendering: reads
+    /// only shim connection state (its lock is never held across handshakes),
+    /// so a slow background handshake can never freeze a SwiftUI body pass.
+    static var isVoiceShortcutsInterruptedLive: Bool {
+        hd_xpc_interrupted()
+    }
+
     /// Explicit user-triggered recovery: clear cooldown and reset connection.
     static func resetConnectionForManualRetry() {
         lock.lock()
         xpcCooldownUntil = nil
         lock.unlock()
         hd_reset_connection()
+    }
+
+    /// Localized advice key + format arguments explaining a VoiceShortcuts
+    /// 4097 refusal from live signature and sandbox facts.
+    static func signatureAdvice() -> (key: String, args: [String]) {
+        let info = (hd_signature_info() as? [String: Any]) ?? [:]
+        let client = info["clientBundleID"] as? String ?? ""
+        let installed = info["bundleID"] as? String ?? ""
+        let wildcard = (info["isWildcard"] as? NSNumber)?.boolValue ?? false
+        let machBlocked = (info["machLookupBlocked"] as? NSNumber)?.boolValue ?? false
+        return ExploitSupportPolicy.hotD0gSignatureAdvice(
+            clientBundleID: client,
+            installedBundleID: installed,
+            isWildcard: wildcard,
+            machLookupBlocked: machBlocked
+        )
+    }
+
+    /// One-line summary for logs / diagnostics export.
+    static func signatureAdviceSummary() -> String {
+        let advice = signatureAdvice()
+        return "\(advice.key) args=\(advice.args.joined(separator: ","))"
     }
 
     static func diagnosticLine() -> String {
@@ -292,6 +320,15 @@ enum Hotd0gAccess {
             connected = result.ok
             if !result.ok {
                 lastFailureSummary = result.detail
+                // Handshake refused/interrupted (4097): enter the same bounded
+                // cooldown so batch callers (e.g. 180 cleaner containers) do not
+                // re-run multi-attempt handshakes per folder, and surface -4097
+                // so callers can show the specific signing/service guidance.
+                if hd_xpc_interrupted() || result.detail.contains("4097") {
+                    xpcCooldownUntil = Date().addingTimeInterval(20)
+                    connected = false
+                    return xpcInterruptedCode
+                }
                 return -1
             }
         }
@@ -335,6 +372,15 @@ enum Hotd0gAccess {
         var sawVerifyFailure = false
         var sawNonConnectRouteFailure = false
         var lastSummary = "no route attempted"
+
+        // A prior failed route/grant can leave the shared XPC connection
+        // interrupted. Rebuild it once before the pre-route fast-fail so a
+        // Library local-swap or Containers/Media photos attempt actually runs
+        // (this was the 27.3 "fast-fail before local-swap" regression).
+        if hd_xpc_interrupted() {
+            hd_reset_connection()
+            _ = connectInternal()
+        }
 
         for route in routes {
             if hd_xpc_interrupted() {

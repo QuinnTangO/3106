@@ -18,6 +18,7 @@ struct CleanerView: View {
     @State private var isCrashBusy = false
     @State private var cleanerHistory: [CleanerHistoryEntry] = []
     @State private var cleaningProgressText = ""
+    @State private var scanIssueSnapshot = CleanerScanIssueSnapshot()
     let confirmationGate = CleanerSafetyPolicy.ConfirmationGate()
     let onOpenSettings: () -> Void
 
@@ -107,6 +108,7 @@ struct CleanerView: View {
     private var cleanerList: some View {
         if records.isEmpty {
             List {
+                noticeSection
                 crashLogSection
                 if isScanning {
                     loadingSection
@@ -116,12 +118,44 @@ struct CleanerView: View {
             }
         } else {
             List {
+                noticeSection
                 summarySection
                 crashLogSection
                 applicationsSection
                 if isScanning {
                     loadingSection
                 }
+            }
+        }
+    }
+
+    private var cleanerNoticeCard: RouteStatusNoticeCard? {
+        // 1. Specific VoiceShortcuts 4097 cause beats everything else: user
+        // needs signing/service guidance, not a generic "route failed" line.
+        if let failureCard = RouteNoticeBuilder.hotD0gFailureCard(language: language) {
+            return failureCard
+        }
+        // 2. Scan ended with containers it could not open due to access:
+        // explain that 0 apps is a grant failure, never "no cache exists".
+        if !isScanning, records.isEmpty, scanIssueSnapshot.hasAccessIssue {
+            return RouteStatusNoticeCard(
+                title: language.text("cleaner.empty_denied_title"),
+                text: language.text("cleaner.access_failed_detail"),
+                color: .orange,
+                systemImage: "lock.shield.fill"
+            )
+        }
+        // 3. Route split / automatic-fallback status prompt.
+        return RouteNoticeBuilder.routeModeCard(language: language)
+    }
+
+    @ViewBuilder
+    private var noticeSection: some View {
+        if let card = cleanerNoticeCard {
+            Section {
+                card
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
             }
         }
     }
@@ -437,6 +471,18 @@ struct CleanerView: View {
                     Text(language.text("cleaner.scanned_count", Int64(scannedAppCount)))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                } else if scanIssueSnapshot.hasAccessIssue {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: AppTheme.emptyIconSize, weight: .light))
+                        .foregroundStyle(.orange)
+                    Text(language.text("cleaner.empty_denied_title"))
+                        .font(.headline)
+                    Text(language.text("cleaner.empty_denied_message"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button(language.text("cleaner.scan_again")) { reload(refreshLaunchServices: true) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
                 } else {
                     Image(systemName: "checkmark.circle")
                         .font(.system(size: AppTheme.emptyIconSize, weight: .light))
@@ -623,8 +669,11 @@ struct CleanerView: View {
         scannedAppCount = 0
         selectedBundleIDs.removeAll()
         records.removeAll()
+        CleanerScanDiagnostics.reset()
+        scanIssueSnapshot = CleanerScanIssueSnapshot()
 
         DispatchQueue.global(qos: .userInitiated).async {
+            CleanerScanDiagnostics.reset()
             var scannedBundleIDs = Set<String>()
             var examinedBundleIDs = Set<String>()
             var discoveredRecords: [CleanerAppRecord] = []
@@ -649,6 +698,7 @@ struct CleanerView: View {
                     guard scanID == requestID else { return }
                     records = snapshot
                     scannedAppCount = count
+                    scanIssueSnapshot = CleanerScanDiagnostics.snapshot()
                 }
             }
 
@@ -796,6 +846,7 @@ struct CleanerView: View {
             DispatchQueue.main.async {
                 guard scanID == requestID else { return }
                 isScanning = false
+                scanIssueSnapshot = CleanerScanDiagnostics.snapshot()
                 log(
                     "cleaner: scan complete bundles=\(processedCount) " +
                         "reclaimableApps=\(discoveredRecords.count)"

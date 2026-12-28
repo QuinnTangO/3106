@@ -154,14 +154,98 @@ func runExtraTests_kernel() {
                 "24C without leading digits rejected")
     expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 0, build: "24B156"),
                 "non-24C build rejected for 27.3 hotd0g")
-    expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 1, build: "24C69"),
-                "hotd0g 27.3.0 patch guard kept")
+    expect(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 1, build: "24D125"),
+           "above 27.3 beta 1 (27.3.1) uses hotd0g as primary")
+    expect(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 4, patch: 0, build: "24E100"),
+           "above 27.3 beta 1 (27.4) uses hotd0g as primary")
+    expectFalse(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 1, build: ""),
+                "27.3.1 empty build fails closed")
+    expect(ExploitSupportPolicy.supportsHotD0g(major: 27, minor: 3, patch: 0, build: "24C5038a"),
+           "24C build outside verified worse_query beta-1 whitelist uses hotd0g primary")
     expect(ExploitSupportPolicy.allowsHotD0gFallback(major: 26, minor: 7, patch: 2),
            "26.7.2 allowed as runtime hotd0g fallback candidate")
     expect(ExploitSupportPolicy.allowsHotD0gFallback(major: 27, minor: 2, patch: 1),
            "27.2.1 allowed as runtime hotd0g fallback candidate")
+    expect(ExploitSupportPolicy.allowsHotD0gFallback(
+        major: 27, minor: 3, patch: 0, build: "24C5037i"),
+        "27.3 beta 1 (≤ boundary) also allowed to fall back to hotd0g when worse_query fails")
     expectFalse(ExploitSupportPolicy.allowsHotD0gFallback(major: 18, minor: 7, patch: 1),
                 "iOS 18 kernel platform not in hotd0g fallback list")
+
+    // RC / release build numbering (<1000) is patched on 27.3, betas are 5xxx.
+    expect(ExploitSupportPolicy.isWorseQueryPatchedBuild("24C69"),
+           "24C69 RC build recognized as patched (not a 5xxx beta)")
+    expect(ExploitSupportPolicy.isWorseQueryPatchedBuild("24C73"),
+           "24C73 release build recognized as patched")
+    expectFalse(ExploitSupportPolicy.isWorseQueryPatchedBuild("24C5048z"),
+                "pre-5049 24C beta still below beta-2 patch build")
+
+    // Pure route split: Library/Media non-containers hotd0g-first; Containers
+    // legacy worse_query first with hotd0g reachable for fallback.
+    expect(ExploitSupportPolicy.prefersHotD0gOverWorseQuery(
+        path: "/private/var/mobile/Library/Logs/CrashReporter"),
+        "CrashReporter under mobile Library prefers hotd0g first")
+    expect(ExploitSupportPolicy.prefersHotD0gOverWorseQuery(
+        path: "/var/mobile/Library/Caches"),
+        "/var Library path canonicalizes and prefers hotd0g first")
+    expect(ExploitSupportPolicy.prefersHotD0gOverWorseQuery(
+        path: "/private/var/mobile/Media/DCIM"),
+        "Media subtree prefers hotd0g first")
+    expectFalse(ExploitSupportPolicy.prefersHotD0gOverWorseQuery(
+        path: "/private/var/mobile/Containers/Data/Application/E46FA3F2-F8CC-473D-B826-73662BCC8D81"),
+        "app containers keep legacy worse_query first")
+    expectFalse(ExploitSupportPolicy.prefersHotD0gOverWorseQuery(
+        path: "/private/var/mobile/Library2"),
+        "sibling prefix Library2 never matches Library root")
+
+    // hotd0g route plan (Erosion-CN v1.0.19 aligned): Library must never go
+    // through PhotosFileProvider; Containers/Media must use Photos only.
+    expect(ExploitSupportPolicy.hotD0gRoutePlan(category: "library") == ["local-swap"],
+           "Library route is local-swap only")
+    expect(ExploitSupportPolicy.hotD0gRoutePlan(category: "containers") == ["photos"],
+           "Containers route is photos only")
+    expect(ExploitSupportPolicy.hotD0gRoutePlan(category: "media") == ["photos"],
+           "Media route is photos only")
+    expect(ExploitSupportPolicy.hotD0gRoutePlan(category: "none") == ["local-swap", "bookmark", "fid"],
+           "other mobile paths keep local-swap with bookmark/fid fallback")
+
+    expect(ExploitSupportPolicy.isHotD0gReachablePath(
+        "/private/var/mobile/Containers/Data/Application/E46FA3F2-F8CC-473D-B826-73662BCC8D81"),
+        "hotd0g reachable for app containers (worse_query fallback)")
+    expect(ExploitSupportPolicy.isHotD0gReachablePath(
+        "/var/mobile/Containers/Shared/AppGroup/group.x"),
+        "hotd0g reachable for shared AppGroup containers")
+    expectFalse(ExploitSupportPolicy.isHotD0gReachablePath(
+        "/private/var/db/lsd"),
+        "/var/db/lsd outside hotd0g roots skipped for fallback")
+    expectFalse(ExploitSupportPolicy.isHotD0gReachablePath(
+        "/private/var/containers/Data/System"),
+        "system data root outside hotd0g roots skipped for fallback")
+
+    // 4097 attribution rules.
+    do {
+        let mach = ExploitSupportPolicy.hotD0gSignatureAdvice(
+            clientBundleID: "com.qingtang.3106", installedBundleID: "com.qingtang.3106",
+            isWildcard: false, machLookupBlocked: true)
+        expect(mach.key == "route.hotd0g.4097.mach_denied" && mach.args.isEmpty,
+               "4097 mach-lookup denial classified as mach_denied")
+        let noID = ExploitSupportPolicy.hotD0gSignatureAdvice(
+            clientBundleID: "", installedBundleID: "com.qingtang.3106",
+            isWildcard: false, machLookupBlocked: false)
+        expect(noID.key == "route.hotd0g.4097.no_identity",
+               "4097 missing application-identifier classified as no_identity")
+        let wild = ExploitSupportPolicy.hotD0gSignatureAdvice(
+            clientBundleID: "*", installedBundleID: "com.qingtang.3106",
+            isWildcard: true, machLookupBlocked: false)
+        expect(wild.key == "route.hotd0g.4097.identity_mismatch" &&
+               wild.args == ["*", "com.qingtang.3106"],
+               "wildcard application-identifier classified as identity_mismatch with args")
+        let ok = ExploitSupportPolicy.hotD0gSignatureAdvice(
+            clientBundleID: "com.qingtang.3106", installedBundleID: "com.qingtang.3106",
+            isWildcard: false, machLookupBlocked: false)
+        expect(ok.key == "route.hotd0g.4097.service",
+               "matching identity with 4097 classified as service not answering")
+    }
 
     // Optional locale-key contract check when Coordinator's JSON bundle exists.
     let locURL = URL(fileURLWithPath: "/tmp/3106-loc-kernel.json")
@@ -504,6 +588,36 @@ func runExtraTests_fs() {
     expectFalse(CleanerSafetyPolicy.isUserApplicationContainerRoot(
         "/private/var/mobile/Containers/Data/PluginKitPlugin/UUID1"
     ), "extension PluginKitPlugin container not user app root")
+
+    // Canonical single-source root check shared by scan / clean / validator:
+    // /var spelling and trailing slash both land on the exact same canonical
+    // string that isUserApplicationContainerRoot and UUID container checks pass.
+    do {
+        let uuid = "E46FA3F2-F8CC-473D-B826-73662BCC8D81"
+        let expected = "/private/var/mobile/Containers/Data/Application/\(uuid)"
+        for raw in [
+            expected,
+            "/var/mobile/Containers/Data/Application/\(uuid)",
+            expected + "/",
+            "/var/mobile/Containers/Data/Application/\(uuid)/"
+        ] {
+            let canonical = CleanerSafetyPolicy.canonicalApplicationContainerRoot(raw)
+            expect(canonical == expected,
+                   "canonicalApplicationContainerRoot normalizes \(raw) to canonical root")
+            if let canonical {
+                let last = (canonical as NSString).lastPathComponent
+                expect(UUID(uuidString: last) != nil &&
+                       CleanerSafetyPolicy.isUserApplicationContainerRoot(canonical),
+                       "canonical root passes both UUID container and cleaner root checks")
+            }
+        }
+        expect(CleanerSafetyPolicy.canonicalApplicationContainerRoot(
+            "/private/var/mobile/Containers/Data/Application/\(uuid)/../../.."
+        ) == nil, "raw .. traversal rejected before canonicalization")
+        expect(CleanerSafetyPolicy.canonicalApplicationContainerRoot(
+            "/private/var/mobile/Containers/Data/PluginKitPlugin/\(uuid)"
+        ) == nil, "PluginKitPlugin root refused by canonicalApplicationContainerRoot")
+    }
 
     let ptProtected = CleanerSafetyPolicy.PlannedTarget.build(
         containerRoot: uuidRoot, relativePath: "Library/Caches", bundleID: "com.apple.springboard"

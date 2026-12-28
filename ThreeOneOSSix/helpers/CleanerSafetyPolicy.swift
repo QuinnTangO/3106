@@ -195,6 +195,18 @@ enum CleanerSafetyPolicy {
         return !rest.isEmpty && !rest.contains("/") && rest != "." && rest != ".."
     }
 
+    /// Single-source canonical user-app container root: lexically normalizes
+    /// (`/var` → `/private/var`, `.`/`..` handling) once and checks the root
+    /// shape on THAT exact canonical string. Callers build any validator URL
+    /// from the returned string rather than `URL.standardizedFileURL`, so a
+    /// pre-check (`isApplicationContainerPath`) and scan-time root checks can
+    /// never disagree on the same input path.
+    static func canonicalApplicationContainerRoot(_ rawPath: String) -> String? {
+        guard let canonical = normalizedCleanerPath(rawPath),
+              isUserApplicationContainerRoot(canonical) else { return nil }
+        return canonical
+    }
+
     /// A planned cleanup target: relative allowlist entry inside a container.
     struct PlannedTarget {
         let containerRoot: String

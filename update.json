@@ -1,8 +1,8 @@
 {
-  "version": "3.2.13",
-  "build": 42,
-  "page": "https://gitee.com/tangzhanyuan/3106/releases/tag/v3.2.13",
-  "ipa": "https://gitee.com/tangzhanyuan/3106/releases/download/v3.2.13/3106-3.2.13-unsigned.ipa",
-  "notes": "3.2.13：新增 hotd0g 后端与 local-swap 授权（支持 27.3 24C 系 build 真实探针验证）、个性定制工坊与全局功能搜索，并全面加固防白苹果写入与内核链防重启保护。",
-  "published": "2026-12-24"
+  "version": "3.2.14",
+  "build": 43,
+  "page": "https://gitee.com/tangzhanyuan/3106/releases/tag/v3.2.14",
+  "ipa": "https://gitee.com/tangzhanyuan/3106/releases/download/v3.2.14/3106-3.2.14-unsigned.ipa",
+  "notes": "3.2.14：修复 iOS 27.3 hotd0g 授权失败（可见载体文件、Library fid 授权、路由与 4097 重连），支持 27.3.1 / 27.3.x 24C build；27.0–27.2.1 保留 worse_query 优先并自动回退 hotd0g；修复缓存清理无数据与 4097 签名提示。",
+  "published": "2026-12-28"
 }

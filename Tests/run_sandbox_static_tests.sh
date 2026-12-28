@@ -142,8 +142,20 @@ grep -q 'releaseAllTracked' "$SRC/helpers/Hotd0gAccess.swift" \
   || fail "releaseAllTracked missing from Hotd0gAccess"
 grep -q 'urlMatches' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
   || fail "photos traversal lost urlMatches check"
-grep -q 'libraryRoot' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
-  || fail "photos route missing Library root support"
+# hotd0g carrier/route regression guards (Erosion-CN v1.0.19 aligned):
+# 27.3 does not index hidden dotfiles, Library must not use Photos traversal.
+grep -q '3106.carrier' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "visible local carrier file missing from Hotd0gShim.m"
+if grep -q 'CarrierMarker_DoNotDelete' "$SRC/exploit/hotd0g/Hotd0gShim.m"; then
+  fail "hidden CarrierMarker dotfile is back (iOS 27.3 FileProvider does not index it)"
+fi
+grep -q 'stringByDeletingLastPathComponent' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "local carrier relative path must be based on Documents, not the carrier file"
+grep -q 'ResolveLocalCarrierFid' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "Library fid=<inode> local-carrier route missing"
+if awk '/^NSDictionary \*hd_photos_grant\(/,/^}/' "$SRC/exploit/hotd0g/Hotd0gShim.m" | grep -q 'libraryRoot'; then
+  fail "hd_photos_grant must not accept Library paths"
+fi
 grep -q 'BMStripSandboxExtensionKeys' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
   || fail "0xf080/0xf081 bookmark strip helper missing"
 grep -q 'hd_reset_connection()' "$SRC/exploit/hotd0g/Hotd0gShim.m" \

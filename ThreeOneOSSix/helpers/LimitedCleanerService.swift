@@ -94,6 +94,60 @@ enum LimitedCleanerError: Error, Equatable {
     case unsafeContainerRoot
     case protectedBundle
     case targetOutsideAllowedScope
+    /// Sandbox grant failed or directories could not be opened (distinct from
+    /// an invalid root or a genuinely empty cache).
+    case containerAccessDenied(code: Int64)
+}
+
+struct CleanerScanIssueSnapshot: Equatable {
+    var containerGrantFailures: Int = 0
+    var lastGrantCode: Int64 = 0
+    var lastGrantPath: String = ""
+    var unreadableDirectoryCount: Int = 0
+    var unsafeRootCount: Int = 0
+
+    var hasAccessIssue: Bool {
+        containerGrantFailures > 0 || unreadableDirectoryCount > 0 || unsafeRootCount > 0
+    }
+}
+
+/// Per-scan counters surfaced in Cleaner UI so an authorization failure is
+/// never presented to the user as "all apps have 0 bytes of cache".
+enum CleanerScanDiagnostics {
+    private static let lock = NSLock()
+    private static var state = CleanerScanIssueSnapshot()
+
+    static func reset() {
+        lock.lock()
+        state = CleanerScanIssueSnapshot()
+        lock.unlock()
+    }
+
+    static func noteGrantFailure(path: String, code: Int64) {
+        lock.lock()
+        state.containerGrantFailures += 1
+        state.lastGrantCode = code
+        state.lastGrantPath = path
+        lock.unlock()
+    }
+
+    static func noteUnreadableDirectory() {
+        lock.lock()
+        state.unreadableDirectoryCount += 1
+        lock.unlock()
+    }
+
+    static func noteUnsafeRoot() {
+        lock.lock()
+        state.unsafeRootCount += 1
+        lock.unlock()
+    }
+
+    static func snapshot() -> CleanerScanIssueSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return state
+    }
 }
 
 /// Running-app probe via FrontBoardServices `FBSSystemService -pidForApplication:`
@@ -192,21 +246,12 @@ enum LimitedCleanerService {
         rootValidator: ContainerRootValidator,
         bundleID: String? = nil
     ) throws -> LimitedCleanerUsage {
-        let root = containerURL.standardizedFileURL
-        guard root.path.hasPrefix("/"),
-              root.path != "/",
-              rootValidator(root) else {
-            throw LimitedCleanerError.unsafeContainerRoot
+        let canonicalRoot = try canonicalValidatedRoot(containerURL, rootValidator: rootValidator)
+        let containerGrant = ContainerStore.grantContainerAccess(canonicalRoot)
+        if containerGrant < 0 {
+            CleanerScanDiagnostics.noteGrantFailure(path: canonicalRoot, code: containerGrant)
+            log("cleaner: container root grant failed code=\(containerGrant) path=\(canonicalRoot)")
         }
-        guard let canonicalRoot = CleanerSafetyPolicy.normalizedCleanerPath(root.path),
-              CleanerSafetyPolicy.isUserApplicationContainerRoot(canonicalRoot) else {
-            throw LimitedCleanerError.unsafeContainerRoot
-        }
-        if let bundleID, !CleanerSafetyPolicy.isThirdPartyCleanableBundle(bundleID) {
-            throw LimitedCleanerError.protectedBundle
-        }
-
-        let containerGrant = ContainerStore.grantContainerAccess(root.path)
         defer { SandboxAccess.release(containerGrant) }
         var targetGrants: [Int64] = []
         defer {
@@ -225,6 +270,7 @@ enum LimitedCleanerService {
         ]
 
         var identities: [String: CleanerSafetyPolicy.FileIdentitySnapshot] = [:]
+        var unreadableTargets = 0
         func measure(_ relative: String) -> BudgetedMeasure {
             let targetPath = (canonicalRoot as NSString).appendingPathComponent(relative)
             let identity = CleanerSafetyPolicy.FileIdentitySnapshot.captureResolved(atPath: targetPath)
@@ -257,6 +303,9 @@ enum LimitedCleanerService {
                 options: [],
                 errorHandler: { _, _ in true }
             ) else {
+                unreadableTargets += 1
+                CleanerScanDiagnostics.noteUnreadableDirectory()
+                log("cleaner: directory unreadable path=\(targetPath)")
                 return BudgetedMeasure(bytes: 0, files: 0, budgetExhausted: false, lockedDirectories: 0)
             }
 
@@ -314,6 +363,12 @@ enum LimitedCleanerService {
 
         let caches = measure("Library/Caches")
         let temporary = measure("tmp")
+        if unreadableTargets == allowedRelativeDirectories.count {
+            // Both cache targets failed to open: this is an access failure,
+            // never "0 bytes of cache". Do not cache or report a fake zero.
+            let code = containerGrant < 0 ? containerGrant : Int64(-4098)
+            throw LimitedCleanerError.containerAccessDenied(code: code)
+        }
         return LimitedCleanerUsage(
             cacheBytes: caches.bytes,
             temporaryBytes: temporary.bytes,
@@ -330,16 +385,7 @@ enum LimitedCleanerService {
         bundleID: String? = nil,
         expectedTargetIdentities: [String: CleanerSafetyPolicy.FileIdentitySnapshot]? = nil
     ) throws -> LimitedCleanerResult {
-        let root = containerURL.standardizedFileURL
-        guard root.path.hasPrefix("/"),
-              root.path != "/",
-              rootValidator(root) else {
-            throw LimitedCleanerError.unsafeContainerRoot
-        }
-        guard let canonicalRoot = CleanerSafetyPolicy.normalizedCleanerPath(root.path),
-              CleanerSafetyPolicy.isUserApplicationContainerRoot(canonicalRoot) else {
-            throw LimitedCleanerError.unsafeContainerRoot
-        }
+        let canonicalRoot = try canonicalValidatedRoot(containerURL, rootValidator: rootValidator)
         if let bundleID {
             guard CleanerSafetyPolicy.isThirdPartyCleanableBundle(bundleID) else {
                 throw LimitedCleanerError.protectedBundle
@@ -364,6 +410,12 @@ enum LimitedCleanerService {
             bundleID: bundleID
         )
         CleanerMeasureCache.removeAll(underContainerPath: canonicalRoot)
+
+        // Hold a root container grant for the entire removal pass (acquired
+        // AFTER scan's grants were released so cached hotd0g paths do not
+        // collide): directory open(rootFD) needs search/read on the root too.
+        let cleanRootGrant = ContainerStore.grantContainerAccess(canonicalRoot)
+        defer { SandboxAccess.release(cleanRootGrant) }
 
         // Keep symlink-grants active for the entire removal pass.
         var targetGrants: [Int64] = []
@@ -489,19 +541,37 @@ enum LimitedCleanerService {
         try withValidatedRootDescriptor(rawURL.path, rootValidator: rootValidator, operation: operation)
     }
 
+    /// Single canonicalization + predicate gate shared by scan, clean and
+    /// descriptor traversal. Eliminates the `standardizedFileURL` divergence
+    /// where an `isApplicationContainerPath`-approved UUID path was rejected.
+    private static func canonicalValidatedRoot(
+        _ containerURL: URL,
+        rootValidator: ContainerRootValidator
+    ) throws -> String {
+        guard let canonicalRoot = CleanerSafetyPolicy.canonicalApplicationContainerRoot(containerURL.path),
+              rootValidator(URL(fileURLWithPath: canonicalRoot, isDirectory: true)) else {
+            CleanerScanDiagnostics.noteUnsafeRoot()
+            log("cleaner: canonical root rejected input=\(containerURL.path)")
+            throw LimitedCleanerError.unsafeContainerRoot
+        }
+        return canonicalRoot
+    }
+
     private static func withValidatedRootDescriptor<T>(
         _ rawPath: String,
         rootValidator: ContainerRootValidator,
         operation: (Int32) throws -> T
     ) throws -> T {
-        let root = URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL
-        guard root.path.hasPrefix("/"),
-              root.path != "/",
-              rootValidator(root) else {
-            throw LimitedCleanerError.unsafeContainerRoot
+        let canonicalRoot = try canonicalValidatedRoot(
+            URL(fileURLWithPath: rawPath, isDirectory: true),
+            rootValidator: rootValidator
+        )
+        let descriptor = open(canonicalRoot, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            let err = Int64(errno)
+            CleanerScanDiagnostics.noteGrantFailure(path: canonicalRoot, code: -err)
+            throw LimitedCleanerError.containerAccessDenied(code: -err)
         }
-        let descriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        guard descriptor >= 0 else { throw LimitedCleanerError.unsafeContainerRoot }
         defer { close(descriptor) }
         return try operation(descriptor)
     }

@@ -2,6 +2,16 @@
 
 All notable user-facing changes are documented in this file.
 
+## [3.2.14 (43)] - 2026-12-28
+
+### Fixed
+
+- **iOS 27.3 hotd0g 授权失败修复（GitHub #3）**：本地载体从隐藏目录 `.CarrierMarker_DoNotDelete` 改为 Documents 下可见文件 `3106.carrier`（iOS 27.3 的 LocalStorage FileProvider 不索引隐藏 dotfile，旧载体拿不到 fp identifier 导致 `xpc-interrupted`）；本地载体相对路径改为以 Documents（载体文件父目录）为基准，而不是载体文件本身；Library 路径改为优先 `LocalStorage fid=<inode>` 根授权（stat / inode 表 / 遍历回退），相对遍历降为回退；`hd_photos_grant` 收窄为只允许 Media/Containers，不再把 Library 送进 PhotosFileProvider。
+- **hotd0g 路由与 4097 恢复**：`routePlan` 对齐 Erosion-CN v1.0.19 —— Library 仅 `local-swap`，Containers/Media 仅 `photos`，其他 `/private/var/mobile` 路径走 `local-swap → bookmark → fid`；进入未缓存授权前若共享 XPC 连接处于 interrupted，先重置并重连一次，不再出现 `xpc-interrupted: fast-fail before local-swap`。
+- **iOS 27.3.1 / 27.3.x 支持**：`24C` 系合法 build（如 `24C101`）在 27.3.1+ 走 hotd0g 运行时探针门控；≤27.3 beta 1 仍 worse_query 优先、失败自动回退 hotd0g；>27.3 beta 1 hotd0g 主通道并在界面提示。
+- **VoiceShortcuts 4097 诊断**：新增签名身份/沙盒事实分类提示（mach-lookup 被拒、缺 application-identifier、Bundle ID 不匹配、服务未应答），四语完整。
+- **缓存清理无数据修复**：统一规范化应用容器根路径，区分“授权/打开失败”与“确实为空”，清理器显示扫描计数与失败原因；锁目录与安全白名单行为保持不变。
+
 ## [3.2.13 (42)] - 2026-12-24
 
 ### Added

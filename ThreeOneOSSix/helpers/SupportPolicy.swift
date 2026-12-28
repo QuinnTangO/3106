@@ -242,33 +242,49 @@ enum ExploitSupportPolicy {
         "\(verifiedIOS27BuildGatedRange) · \(verifiedIOS27Builds.joined(separator: ", ")) / \(verifiedIOS27HotD0gRange) · \(verifiedIOS27HotD0gBuilds.joined(separator: ", "))"
     }
 
-    /// hotd0g covers iOS 15.0–27.3 RC. In 3106 `supportsHotD0g` selects
-    /// 27.3.0 `24C` builds (excluding worse_query's verified 24C5037i) after
-    /// build syntax validation; hotd0g's own runtime open/write probe decides
-    /// real usability and fails closed. Empty builds always return false.
+    /// Route policy (boundary confirmed by operator): iOS ≤ 27.3 beta 1 uses
+    /// legacy worse_query as primary with hotd0g as automatic fallback; above
+    /// 27.3 beta 1 (27.3 beta 2 / RC / final and later 27.x) hotd0g is primary
+    /// because Apple patched worse_query mid-cycle. hotd0g's own runtime
+    /// open/write probe still decides real usability and fails closed; empty
+    /// or malformed build strings always return false.
     static func supportsHotD0g(major: Int, minor: Int, patch: Int, build: String = "") -> Bool {
-        guard major == 27, minor == 3, patch == 0 else { return false }
+        guard major == 27, minor >= 3, minor >= 0, patch >= 0 else { return false }
         // Beta 1 (24C5037i) stays on its verified worse_query route.
         guard !verifiedIOS27Builds.contains(build) else { return false }
-        return isValidHotD0g27BuildString(build)
+        if minor == 3, patch == 0 {
+            // 27.3.0 train uses 24C builds (24C5049d beta 2, 24C69 RC, 24C73, …).
+            return isValidHotD0g27BuildString(build)
+        }
+        return isValidHotD0gBuildString(build)
     }
 
     /// Validates `24C` build syntax (24C + digits + optional letters, e.g.
     /// 24C69, 24C5049d) before delegating to hotd0g's runtime open/write probe.
-    /// hotd0g performs no kernel corruption, so a runtime probe failure is a
-    /// safe refusal rather than a reason to pre-reject every 24C build.
     static func isValidHotD0g27BuildString(_ build: String) -> Bool {
-        guard build.hasPrefix("24C"), build.count >= 4, build.count <= 12 else {
-            return false
-        }
-        let suffix = build.dropFirst(3)
-        guard let first = suffix.first, first.isASCII, first.isNumber else { return false }
-        return suffix.allSatisfy { $0.isASCII && ($0.isNumber || ($0.isLetter && $0.isLowercase)) }
+        guard build.hasPrefix("24C") else { return false }
+        return isValidHotD0gBuildString(build)
     }
 
-    /// Runtime fallback candidates (e.g. when worse_query refuses a path on
-    /// 26.0–27.2.1). Deliberately separate from `supportsHotD0g` so UI badges
-    /// and `verifiedIOS27HotD0gBuilds` keep their "verified support" meaning.
+    /// General 27-train build syntax: `24` + uppercase train letter + digits +
+    /// optional lowercase beta suffix (e.g. 24C69, 24C5049d, 24D125).
+    static func isValidHotD0gBuildString(_ build: String) -> Bool {
+        guard build.hasPrefix("24"), build.count >= 4, build.count <= 12 else {
+            return false
+        }
+        let suffix = build.dropFirst(2)
+        guard let letter = suffix.first, letter.isASCII, letter.isUppercase else {
+            return false
+        }
+        let afterLetter = suffix.dropFirst()
+        let digits = afterLetter.prefix(while: { $0.isASCII && $0.isNumber })
+        guard !digits.isEmpty else { return false }
+        let tail = afterLetter.dropFirst(digits.count)
+        return tail.allSatisfy { $0.isASCII && $0.isLetter && $0.isLowercase }
+    }
+
+    /// Runtime fallback candidates for legacy worse_query paths that can
+    /// automatically fall back to hotd0g when worse_query refuses the path.
     static func allowsHotD0gFallback(
         major: Int,
         minor: Int,
@@ -280,13 +296,104 @@ enum ExploitSupportPolicy {
         }
         guard minor >= 0, patch >= 0 else { return false }
         if major == 26 {
-            return (minor == 6 && patch >= 2 && build == "23G90") ||
-                (minor == 7 && patch <= 3)
+            if supportsBadQuery(major: major, minor: minor, patch: patch) {
+                return false
+            }
+            return supportsWorseQuery(major: major, minor: minor, patch: patch, build: build)
         }
-        if major == 27, minor <= 2 {
-            return true
+        if major == 27 {
+            return supportsWorseQuery(
+                major: major, minor: minor, patch: patch, build: build
+            ) || isWorseQueryPatchedBuild(build)
         }
         return false
+    }
+
+    /// Pure lexical path canonicalizer shared by route rules: `/var` →
+    /// `/private/var`, folds `.` and `..`, strips trailing slashes. No disk IO.
+    static func canonicalHotD0gRoutePath(_ raw: String) -> String {
+        guard raw.hasPrefix("/") else { return "" }
+        var parts: [String] = []
+        for segment in raw.split(separator: "/", omittingEmptySubsequences: true) {
+            if segment == "." { continue }
+            if segment == ".." {
+                if !parts.isEmpty { parts.removeLast() }
+                continue
+            }
+            parts.append(String(segment))
+        }
+        var p = "/" + parts.joined(separator: "/")
+        if p == "/var" || p.hasPrefix("/var/") {
+            p = "/private" + p
+        }
+        return p
+    }
+
+    /// Pure rule for paths hotd0g's runtime routes can reach: subtrees of
+    /// `/private/var/mobile/{Containers,Media,Library}`.
+    static func isHotD0gReachablePath(_ raw: String) -> Bool {
+        let p = canonicalHotD0gRoutePath(raw)
+        guard !p.isEmpty else { return false }
+        let roots = [
+            "/private/var/mobile/Containers",
+            "/private/var/mobile/Media",
+            "/private/var/mobile/Library"
+        ]
+        return roots.contains { p == $0 || p.hasPrefix($0 + "/") }
+    }
+
+    /// Pure rule: `/private/var/mobile/Library` and `/private/var/mobile/Media`
+    /// are non-container paths for worse_query's class-7 group Caches query —
+    /// worse_query reliably refuses them with `-6`, so where hotd0g is allowed
+    /// on this OS these paths try hotd0g FIRST (same split used by reference
+    /// implementations).
+    static func prefersHotD0gOverWorseQuery(path raw: String) -> Bool {
+        let p = canonicalHotD0gRoutePath(raw)
+        guard !p.isEmpty else { return false }
+        return p == "/private/var/mobile/Library" || p.hasPrefix("/private/var/mobile/Library/")
+            || p == "/private/var/mobile/Media" || p.hasPrefix("/private/var/mobile/Media/")
+    }
+
+    /// Pure hotd0g route plan (Erosion-CN v1.0.19 aligned). Kept in
+    /// SupportPolicy so the policy test target can compile and assert it
+    /// without the device-only Hotd0gAccess.swift shim bridge.
+    /// - library: local-swap only (LocalStorage fid=<inode> first inside shim)
+    /// - containers/media: PhotosFileProvider traversal only
+    /// - other mobile paths: local-swap, then bookmark, then fid
+    static func hotD0gRoutePlan(category: String) -> [String] {
+        switch category {
+        case "library": return ["local-swap"]
+        case "containers": return ["photos"]
+        case "media": return ["photos"]
+        default: return ["local-swap", "bookmark", "fid"]
+        }
+    }
+
+    /// Pure classifier for VoiceShortcuts 4097 failures. Maps signature /
+    /// sandbox facts to a localized advice key + format arguments so every
+    /// screen shows one consistent explanation instead of a bare `-4097`.
+    static func hotD0gSignatureAdvice(
+        clientBundleID: String,
+        installedBundleID: String,
+        isWildcard: Bool,
+        machLookupBlocked: Bool
+    ) -> (key: String, args: [String]) {
+        if machLookupBlocked {
+            return ("route.hotd0g.4097.mach_denied", [])
+        }
+        let client = clientBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let installed = installedBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if client.isEmpty {
+            return ("route.hotd0g.4097.no_identity", [])
+        }
+        if isWildcard || (!installed.isEmpty && client != installed) {
+            let shownClient = isWildcard && client != "*" ? client : (isWildcard ? "*" : client)
+            return (
+                "route.hotd0g.4097.identity_mismatch",
+                [shownClient, installed.isEmpty ? "—" : installed]
+            )
+        }
+        return ("route.hotd0g.4097.service", [])
     }
 
     /// worse_query targets iOS 26.7.0–26.7.3 and 27.0–27.2 (plus verified 26.6.2).
@@ -299,7 +406,10 @@ enum ExploitSupportPolicy {
         guard build.hasPrefix("24C") else { return false }
         let digits = build.dropFirst(3).prefix(while: { $0.isASCII && $0.isNumber })
         guard let number = Int(digits) else { return false }
-        return number >= 5049
+        // 24C betas are numbered 5xxx (beta 1 = 24C5037i < 5049 is unpatched;
+        // beta 2 = 24C5049d is patched), whereas 27.3 RC / release builds are
+        // numbered <1000 (e.g. 24C69) and are patched too.
+        return !(number >= 5000 && number < 5049)
     }
 
     /// `build` defaults to an empty string on purpose: an empty build is not
