@@ -160,6 +160,20 @@ grep -q 'BMStripSandboxExtensionKeys' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
   || fail "0xf080/0xf081 bookmark strip helper missing"
 grep -q 'hd_reset_connection()' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
   || fail "shim does not reset connection on timeout"
+# hotd0g 4097 identity diagnostics: a failed handshake must say what the
+# VoiceShortcuts service sees (signature identity, LS record, Shortcuts app).
+grep -q 'HDSignatureIdentityLine' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "hotd0g identity diagnostic line missing from Hotd0gShim.m"
+grep -q 'hotd0g identity:' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "connect failure does not log the identity line"
+grep -q 'HDLaunchServicesRecordStatus' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "LaunchServices record check missing from Hotd0gShim.m"
+grep -q 'HDShortcutsAppStatus' "$SRC/exploit/hotd0g/Hotd0gShim.m" \
+  || fail "Shortcuts app presence check missing from Hotd0gShim.m"
+grep -q 'Hotd0g signature:' "$SRC/helpers/SandboxDiagnostics.swift" \
+  || fail "diagnostics export missing the Hotd0g signature line"
+grep -q 'signatureIdentitySummary' "$SRC/helpers/Hotd0gAccess.swift" \
+  || fail "Hotd0gAccess.signatureIdentitySummary missing"
 
 grep -q 'return -12;' "$SRC/exploit/worse_query.m" \
   || fail "worse_query -12 lock-busy code missing"

@@ -2862,6 +2862,8 @@
 "route.hotd0g.4097.no_identity" = "VoiceShortcuts chỉ phản hồi app có danh tính chữ ký xác định được, nhưng chữ ký hiện tại thiếu application-identifier. Hãy ký lại bằng công cụ khác (ví dụ SideStore hoặc AltStore với Apple ID cá nhân).";
 "route.hotd0g.4097.identity_mismatch" = "VoiceShortcuts từ chối kết nối vì định danh chữ ký (%@) không khớp Bundle ID cài đặt thực tế (%@). Nếu ký bằng công cụ chứng chỉ, hãy mở rộng Bundle Identifier, bật 'Use Certificate Bundle ID' ('Match provisioning identifier' trong Signulous), ký lại, xóa biểu tượng cũ ngoài màn hình rồi cài lại. Nếu vẫn lỗi, hồ sơ cấu hình thiếu quyền — hãy thử ký bằng Apple ID cá nhân qua SideStore / AltStore.";
 "route.hotd0g.4097.service" = "Danh tính chữ ký đã khớp nhưng dịch vụ VoiceShortcuts không phản hồi hoặc bị ngắt. Hãy đảm bảo app Phím tắt (Shortcuts) hệ thống chưa bị xóa và đã mở ít nhất một lần. Chờ vài giây rồi quét lại; nếu vẫn lỗi, hãy khởi động lại máy.";
+"route.hotd0g.4097.not_registered" = "Danh tính chữ ký đã khớp nhưng iOS chưa đăng ký bản cài này (không có bản ghi LaunchServices cho %@), nên VoiceShortcuts đã ngắt kết nối (4097). Hãy khởi động lại máy rồi thử lại; nếu vẫn lỗi, hãy cài đặt lại một lần bằng công cụ ký (cài đè là đủ).";
+"route.hotd0g.4097.no_shortcuts" = "Danh tính chữ ký đã khớp nhưng app Phím tắt (Shortcuts) hệ thống không có, nên dịch vụ VoiceShortcuts không phản hồi. Hãy cài lại Phím tắt từ App Store, mở một lần rồi thử lại.";
 "route.mode.worse_short" = "Ưu tiên worse_query, dự phòng hotd0g";
 "route.mode.hotd0g_short" = "hotd0g (worse_query đã bị vá)";
 "unlock.primary_route" = "Chiến lược kênh sandbox";

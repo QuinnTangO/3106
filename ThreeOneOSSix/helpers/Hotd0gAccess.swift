@@ -189,11 +189,15 @@ enum Hotd0gAccess {
         let installed = info["bundleID"] as? String ?? ""
         let wildcard = (info["isWildcard"] as? NSNumber)?.boolValue ?? false
         let machBlocked = (info["machLookupBlocked"] as? NSNumber)?.boolValue ?? false
+        let lsRecord = (info["launchServicesRecord"] as? NSNumber)?.intValue ?? -1
+        let shortcuts = (info["shortcutsInstalled"] as? NSNumber)?.intValue ?? -1
         return ExploitSupportPolicy.hotD0gSignatureAdvice(
             clientBundleID: client,
             installedBundleID: installed,
             isWildcard: wildcard,
-            machLookupBlocked: machBlocked
+            machLookupBlocked: machBlocked,
+            launchServicesRecord: lsRecord,
+            shortcutsInstalled: shortcuts
         )
     }
 
@@ -201,6 +205,33 @@ enum Hotd0gAccess {
     static func signatureAdviceSummary() -> String {
         let advice = signatureAdvice()
         return "\(advice.key) args=\(advice.args.joined(separator: ","))"
+    }
+
+    /// One-line "what the Siri Shortcuts service sees" for the diagnostics
+    /// export: signature identity, LaunchServices record and Shortcuts app.
+    /// Mirrors the shim's connect-failure log line so a pasted diagnostics
+    /// report alone explains a 4097.
+    static func signatureIdentitySummary() -> String {
+        let info = (hd_signature_info() as? [String: Any]) ?? [:]
+        func word(_ value: Int) -> String {
+            if value > 0 { return "yes" }
+            if value == 0 { return "no" }
+            return "unknown"
+        }
+        let client = info["clientBundleID"] as? String ?? ""
+        let installed = info["bundleID"] as? String ?? ""
+        let appID = info["applicationIdentifier"] as? String ?? ""
+        let signing = info["signingIdentifier"] as? String ?? ""
+        let wildcard = (info["isWildcard"] as? NSNumber)?.boolValue ?? false
+        let lsRecord = (info["launchServicesRecord"] as? NSNumber)?.intValue ?? -1
+        let shortcuts = (info["shortcutsInstalled"] as? NSNumber)?.intValue ?? -1
+        return "client=\(client.isEmpty ? "(none)" : client)" +
+            ", installed=\(installed.isEmpty ? "(none)" : installed)" +
+            ", applicationIdentifier=\(appID.isEmpty ? "(none)" : appID)" +
+            ", signing=\(signing.isEmpty ? "(none)" : signing)" +
+            ", wildcard=\(wildcard ? "yes" : "no")" +
+            ", launchServicesRecord=\(word(lsRecord))" +
+            ", shortcutsApp=\(word(shortcuts))"
     }
 
     static func diagnosticLine() -> String {

@@ -1,8 +1,8 @@
 {
-  "version": "3.2.14",
-  "build": 43,
-  "page": "https://gitee.com/tangzhanyuan/3106/releases/tag/v3.2.14",
-  "ipa": "https://gitee.com/tangzhanyuan/3106/releases/download/v3.2.14/3106-3.2.14-unsigned.ipa",
-  "notes": "3.2.14：修复 iOS 27.3 hotd0g 授权失败（可见载体文件、Library fid 授权、路由与 4097 重连），支持 27.3.1 / 27.3.x 24C build；27.0–27.2.1 保留 worse_query 优先并自动回退 hotd0g；修复缓存清理无数据与 4097 签名提示。",
-  "published": "2026-12-28"
+  "version": "3.2.15",
+  "build": 44,
+  "page": "https://gitee.com/tangzhanyuan/3106/releases/tag/v3.2.15",
+  "ipa": "https://gitee.com/tangzhanyuan/3106/releases/download/v3.2.15/3106-3.2.15-unsigned.ipa",
+  "notes": "3.2.15：hotd0g 4097 诊断增强——连接失败时记录 VoiceShortcuts 看到的签名身份（application-identifier / 签名标识 / 安装包名 / 通配符 / LaunchServices 记录 / 快捷指令 App），诊断导出新增 Hotd0g signature 行，并细分 4097 提示（未登记安装 / 缺少快捷指令 / 服务未应答）。",
+  "published": "2026-12-31"
 }

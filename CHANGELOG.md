@@ -2,6 +2,15 @@
 
 All notable user-facing changes are documented in this file.
 
+## [3.2.15 (44)] - 2026-12-31
+
+### Fixed
+
+- **hotd0g 4097 诊断增强（iOS 27.3.1 日志）**：连接失败时新增 `hotd0g identity:` 日志行，记录 VoiceShortcuts 服务看到的签名身份（`application-identifier`、签名标识、实际安装包名、是否通配符）、LaunchServices 是否有本 App 记录、系统「快捷指令」App 是否存在；此前日志只有 `handshake attempt failed (code=4097)`，无法区分「签名身份不匹配 / 未登记安装 / 缺快捷指令 / 服务卡死」。
+- **诊断导出新增 `Hotd0g signature:` 行**：与日志同源的签名身份摘要（client / installed / applicationIdentifier / signing / wildcard / launchServicesRecord / shortcutsApp），用户只需粘贴诊断即可定位 4097。
+- **4097 提示细分**：在原有「mach-lookup 被拒 / 缺 application-identifier / 签名标识与安装包名不一致 / 服务未应答」四类之外，新增「LaunchServices 未登记本次安装」（提示重启设备或覆盖重装）与「缺少系统快捷指令 App」两类，四语同步。
+- **握手重试退避**：三次握手探测在第二次与第三次之间增加一次短退避（4097 时约 400ms），避免冷启动的 siriactionsd 还没起来就被连续打断。
+
 ## [3.2.14 (43)] - 2026-12-28
 
 ### Fixed

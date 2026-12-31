@@ -245,6 +245,30 @@ func runExtraTests_kernel() {
             isWildcard: false, machLookupBlocked: false)
         expect(ok.key == "route.hotd0g.4097.service",
                "matching identity with 4097 classified as service not answering")
+        let unregistered = ExploitSupportPolicy.hotD0gSignatureAdvice(
+            clientBundleID: "com.qingtang.3106", installedBundleID: "com.qingtang.3106",
+            isWildcard: false, machLookupBlocked: false, launchServicesRecord: 0)
+        expect(unregistered.key == "route.hotd0g.4097.not_registered" &&
+               unregistered.args == ["com.qingtang.3106"],
+               "missing LaunchServices record classified as not_registered with bundle arg")
+        let noShortcuts = ExploitSupportPolicy.hotD0gSignatureAdvice(
+            clientBundleID: "com.qingtang.3106", installedBundleID: "com.qingtang.3106",
+            isWildcard: false, machLookupBlocked: false, launchServicesRecord: 1,
+            shortcutsInstalled: 0)
+        expect(noShortcuts.key == "route.hotd0g.4097.no_shortcuts",
+               "missing Shortcuts app classified as no_shortcuts")
+        let lsKnown = ExploitSupportPolicy.hotD0gSignatureAdvice(
+            clientBundleID: "com.qingtang.3106", installedBundleID: "com.qingtang.3106",
+            isWildcard: false, machLookupBlocked: false, launchServicesRecord: 1,
+            shortcutsInstalled: 1)
+        expect(lsKnown.key == "route.hotd0g.4097.service",
+               "healthy LS record + Shortcuts app keeps service advice")
+        let mismatchWins = ExploitSupportPolicy.hotD0gSignatureAdvice(
+            clientBundleID: "*", installedBundleID: "com.qingtang.3106",
+            isWildcard: true, machLookupBlocked: false, launchServicesRecord: 0,
+            shortcutsInstalled: 0)
+        expect(mismatchWins.key == "route.hotd0g.4097.identity_mismatch",
+               "identity mismatch takes precedence over LS/Shortcuts hints")
     }
 
     // Optional locale-key contract check when Coordinator's JSON bundle exists.

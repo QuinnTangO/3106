@@ -2862,6 +2862,8 @@
 "route.hotd0g.4097.no_identity" = "VoiceShortcuts 服务只应答签名身份可识别的应用，而当前签名缺少 application-identifier。请更换签名方式（如 SideStore / AltStore 个人证书自签）重新签名安装。";
 "route.hotd0g.4097.identity_mismatch" = "VoiceShortcuts 识别到的签名标识（%@）与实际安装包名（%@）不一致，因此拒绝了连接（4097）。使用全能签 / 轻松签等证书工具签名时：请在签名页展开 Bundle Identifier，勾选「使用证书 Bundle ID」（Signulous 开启 Match provisioning identifier）后重新签名，并删除桌面旧图标再安装；若仍失败，说明描述文件权限受限，可改用 SideStore / AltStore 个人 Apple ID 自签。";
 "route.hotd0g.4097.service" = "当前签名身份匹配正常，但 VoiceShortcuts 服务未应答或已中断。请确认系统自带「快捷指令」App 未被卸载且至少打开过一次；若刚安装或刚崩溃过，稍候几秒后点击重新扫描，仍无效可重启一次手机。";
+"route.hotd0g.4097.not_registered" = "签名身份一致，但系统还没登记这次安装（LaunchServices 无记录：%@），VoiceShortcuts 因此切断了连接（4097）。请先重启设备再试；仍不行请用签名工具重新安装一次（覆盖安装即可）。";
+"route.hotd0g.4097.no_shortcuts" = "签名身份一致，但系统自带的「快捷指令」App 不在，VoiceShortcuts 服务（属于快捷指令）不会应答。请从 App Store 重新安装「快捷指令」，打开一次后再回来重试。";
 "route.mode.worse_short" = "worse_query 优先，失败回退 hotd0g";
 "route.mode.hotd0g_short" = "hotd0g（worse_query 已被系统封堵）";
 "unlock.primary_route" = "沙盒路由策略";

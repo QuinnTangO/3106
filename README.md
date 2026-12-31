@@ -18,9 +18,9 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 当前版本 | **3.2.14**（正式版，build 43） |
-| 当前发布 | **v3.2.14**（build 43，2026-12-28：修复 iOS 27.3 hotd0g 授权（可见载体、Library fid、路由与 4097 重连），支持 27.3.1 / 27.3.x `24C` build，修复缓存清理无数据与 4097 签名提示；SHA256 以 `dist/SHA256SUMS.txt` 为准） |
-| 上一版本 | **v3.2.12**（build 40，2026-11-27：开屏广告缓存锁死页重做、自定义路径与批量恢复；SHA256 以 `dist/SHA256SUMS.txt` 为准） |
+| 当前版本 | **3.2.15**（正式版，build 44） |
+| 当前发布 | **v3.2.15**（build 44，2026-12-31：hotd0g 4097 诊断增强——连接失败日志与诊断导出新增签名身份 / LaunchServices 记录 / 快捷指令 App 检查，4097 提示细分；SHA256 以 `dist/SHA256SUMS.txt` 为准） |
+| 上一版本 | **v3.2.14**（build 43，2026-12-28：iOS 27.3 hotd0g 授权修复、27.3.1 / 27.3.x 支持、缓存清理与 4097 签名提示；SHA256 以 `dist/SHA256SUMS.txt` 为准） |
 | 支持系统 | iOS 17.0–18.7.1（内核链限精确 build+SoC 白名单） · 26.0–26.6.1（另 26.6.2 限 `23G90`） · 26.7–26.7.3 · 27.0–27.2 · 27.3 beta 1（`24C5037i`） · 27.3.0 `24C` 系 build（`24C69` 已验证，其余合法 `24C` build 走真实探针门控） · 27.3.1 / 27.3.x `24C` 系 build（如 `24C101`，走 hotd0g 运行时探针门控） |
 | 访问后端 | kernel / `bad_query` / `worse_query` / `hotd0g`（按系统版本自动选择） |
 | 界面语言 | 简体中文 · English · Tiếng Việt · 한국어 |
@@ -62,6 +62,7 @@
 
 | 版本 | 主要内容 |
 | --- | --- |
+| **3.2.15** | hotd0g 4097 诊断增强：连接失败日志与诊断导出新增签名身份 / LaunchServices 记录 / 快捷指令 App 检查；4097 提示细分「未登记安装」「缺少快捷指令」；握手退避微调 |
 | **3.2.14** | iOS 27.3 hotd0g 授权修复（可见载体文件、Documents 基准、Library `fid=<inode>`、photos 仅 Media/Containers、4097 重连）、27.3.1 / 27.3.x 支持、缓存清理无数据与 4097 签名提示 |
 | **3.2.13** | hotd0g 后端与 `local-swap` 授权加固、个性定制工坊与全局搜索、铃声/APFS 暂存/分流与三类诊断工具、全链路防白苹果与内核防 panic 加固 |
 | **3.2.12** | 广告锁页面按参考项目重做（概览卡、应用分组、行内操作、批量菜单）；26 应用 / 65 路径 + SDK 扫描、防重建锁、白名单、自定义路径、批量恢复；自签名文件选择改用 UIKit 选择器；缓存清理器跳过锁目录；iPhone 15+/现代 iPad 电池预设保护；Wi-Fi 用户名留空/大小写兼容；项目地址展示 GitHub，更新下载仍走 Gitee |
@@ -174,13 +175,15 @@
 
 使用证书与描述文件时，描述文件必须是包含 **App Groups** 能力的显式 App ID；通配符 profile 无法携带 App Group。
 
+iOS 27.3+ 的 `hotd0g` 走系统 VoiceShortcuts（siriactionsd）服务，它只应答「签名里的 `application-identifier` 能对应到已安装 App」的调用：请确认签名后的 `application-identifier` 与实际 Bundle ID（`com.qingtang.3106`）一致，**不要用通配符**（全能签 / 轻松签请在签名页展开 Bundle Identifier，勾选「使用证书 Bundle ID」）；同时保留系统自带「快捷指令」App。若仍报 4097，到「设置 → 沙盒诊断」导出诊断，`Hotd0g signature:` 行会说明服务看到的是签名不一致、LaunchServices 未登记、缺快捷指令还是服务未应答。
+
 ## 构建与测试
 
 | 任务 | 命令 |
 | --- | --- |
 | 无签名构建 | `xcodebuild -project ThreeOneOSSix.xcodeproj -scheme 3106 -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build` |
 | 策略测试 | `bash Tests/run_policy_tests.sh` |
-| 产物目录 | `dist/`，当前文件名 `3106-3.2.11-unsigned.ipa`，校验值以 `dist/SHA256SUMS.txt` 为准 |
+| 产物目录 | `dist/`，当前文件名 `3106-3.2.15-unsigned.ipa`，校验值以 `dist/SHA256SUMS.txt` 为准 |
 
 ## 下载与更新检查
 
@@ -188,7 +191,7 @@
 
 - 正式发布：<https://gitee.com/tangzhanyuan/3106/releases>
 - 更新清单：<https://gitee.com/tangzhanyuan/3106/raw/3106/update.json>
-- 当前正式版安装包：`3106-3.2.14-unsigned.ipa` / build 43，SHA256 以 `dist/SHA256SUMS.txt` 与 Release 附件 `SHA256SUMS.txt` 为准
+- 当前正式版安装包：`3106-3.2.15-unsigned.ipa` / build 44，SHA256 以 `dist/SHA256SUMS.txt` 与 Release 附件 `SHA256SUMS.txt` 为准
 - GitHub Releases 仅作项目主页与 IPA 备份镜像，不参与应用内更新检查。
 
 发布资产为未签名 IPA，需要按上面的签名方式自行签名后安装。

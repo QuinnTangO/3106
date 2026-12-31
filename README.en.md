@@ -18,9 +18,9 @@
 
 | Item | Value |
 | --- | --- |
-| Version | **3.2.14** (stable, build 43) |
-| Current release | **v3.2.14** (build 43, 2026-12-28: fixes the iOS 27.3 hotd0g grant path with a visible carrier file, Library `fid=<inode>` grant, corrected route order and 4097 reconnect; adds 27.3.1 / 27.3.x `24C` build support, cleaner empty-data reporting and 4097 signature guidance. SHA256 per `dist/SHA256SUMS.txt`) |
-| Previous release | **v3.2.12** (build 40, 2026-11-27: splash ad cache blocker layout rebuild and custom rules; SHA256 per `dist/SHA256SUMS.txt`) |
+| Version | **3.2.15** (stable, build 44) |
+| Current release | **v3.2.15** (build 44, 2026-12-31: hotd0g 4097 diagnostics — the connect-failure log and diagnostics export now report the signature identity, LaunchServices record and Shortcuts app presence, and 4097 advice is split into more cases. SHA256 per `dist/SHA256SUMS.txt`) |
+| Previous release | **v3.2.14** (build 43, 2026-12-28: iOS 27.3 hotd0g grant fixes, 27.3.1 / 27.3.x support, cleaner empty-data and 4097 signature guidance; SHA256 per `dist/SHA256SUMS.txt`) |
 | Supported systems | iOS 17.0–18.7.1 (kernel chain restricted to exact build + SoC allowlist) · 26.0–26.6.1 (plus 26.6.2 only `23G90`) · 26.7–26.7.3 · 27.0–27.2 · 27.3 beta 1 (`24C5037i`) · 27.3.0 `24C` train builds (`24C69` verified; other valid `24C` builds gated by a live grant/read-write probe) · 27.3.1 / 27.3.x `24C` train builds (e.g. `24C101`, gated by the same hotd0g runtime probe) |
 | Access backend | kernel / `bad_query` / `worse_query` / `hotd0g` (selected automatically by OS version) |
 | UI languages | Simplified Chinese · English · Vietnamese · Korean |
@@ -54,6 +54,7 @@
 
 | Version | Main changes |
 | --- | --- |
+| **3.2.15** | hotd0g 4097 diagnostics: the connect-failure log and diagnostics export now report the signature identity, LaunchServices record and Shortcuts app presence; 4097 advice split for "not registered" and "Shortcuts app missing"; handshake backoff tweak |
 | **3.2.14** | iOS 27.3 hotd0g grant fixes (visible carrier file, Documents-based traversal, Library `fid=<inode>`, photos restricted to Media/Containers, 4097 reconnect), 27.3.1 / 27.3.x support, cleaner empty-data and 4097 signature guidance |
 | **3.2.13** | hotd0g backend and local-swap grants, searchable Personalization Studio, maintenance/diagnostics tools, and boot-safety / kernel-panic hardening |
 | **3.2.12** | Ad-lock page rebuilt to match the reference layout; 26 apps / 65 paths + SDK scan, anti-recreate lock, whitelist, custom paths, batch restore; UIKit document picker for self-signed builds; cleaner skips locked directories; iPhone 15+/modern iPad battery-preset guard; Wi-Fi username compatibility; project address shows GitHub while updates/downloads stay on Gitee |
@@ -122,7 +123,9 @@ The IPA is unsigned and must be signed with your own tool (LCSign / Sideloadly /
 
 **iOS 26.7+ / 27.x must keep the App Group entitlement** (Sideloadly drops it; use Impactor or Xcode).
 
-Current release: `3106-3.2.14-unsigned.ipa` / build 43 (SHA256 per `dist/SHA256SUMS.txt` and the Release `SHA256SUMS.txt` asset). On iOS 17/18 the kernel chain runs only on allowlisted builds and SoCs; a dirty kernel attempt locks retry until the device actually reboots. Overwrite installs no longer replay onboarding.
+On iOS 27.3+ `hotd0g` goes through the system VoiceShortcuts (siriactionsd) service, which only answers callers whose signature `application-identifier` maps to an installed app: keep the signed `application-identifier` equal to the installed bundle ID (`com.qingtang.3106`), do **not** use a wildcard (in LCSign-style tools expand Bundle Identifier and tick "Use Certificate Bundle ID"), and keep the built-in Shortcuts app installed. If 4097 persists, export Settings → Sandbox Diagnostics: the `Hotd0g signature:` line shows whether the service sees an identity mismatch, a missing LaunchServices record, a missing Shortcuts app, or an unresponsive service.
+
+Current release: `3106-3.2.15-unsigned.ipa` / build 44 (SHA256 per `dist/SHA256SUMS.txt` and the Release `SHA256SUMS.txt` asset). On iOS 17/18 the kernel chain runs only on allowlisted builds and SoCs; a dirty kernel attempt locks retry until the device actually reboots. Overwrite installs no longer replay onboarding.
 
 ## Download & update check
 

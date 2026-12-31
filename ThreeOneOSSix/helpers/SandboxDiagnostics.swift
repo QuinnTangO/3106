@@ -102,6 +102,7 @@ enum SandboxDiagnostics {
         lines.append("Backend: \(SandboxAccess.backend.displayName)")
         lines.append("App Group: \(SandboxAccess.appGroup ?? "(none)")")
         lines.append("Hotd0g: \(Hotd0gAccess.diagnosticLine())")
+        lines.append("Hotd0g signature: \(Hotd0gAccess.signatureIdentitySummary())")
         lines.append("Backend fallback: \(SandboxAccess.fallbackDiagnosticSummary)")
         if let probeResult {
             lines.append("Probe: \(probeResult ? "ok" : "FAILED")")

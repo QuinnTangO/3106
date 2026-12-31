@@ -376,7 +376,9 @@ enum ExploitSupportPolicy {
         clientBundleID: String,
         installedBundleID: String,
         isWildcard: Bool,
-        machLookupBlocked: Bool
+        machLookupBlocked: Bool,
+        launchServicesRecord: Int = -1,
+        shortcutsInstalled: Int = -1
     ) -> (key: String, args: [String]) {
         if machLookupBlocked {
             return ("route.hotd0g.4097.mach_denied", [])
@@ -392,6 +394,15 @@ enum ExploitSupportPolicy {
                 "route.hotd0g.4097.identity_mismatch",
                 [shownClient, installed.isEmpty ? "—" : installed]
             )
+        }
+        // Identity matches, so the service looked up our bundle ID. A missing
+        // LaunchServices record or a missing Shortcuts app explains a 4097
+        // that a restart / reinstall fixes; otherwise the service is stuck.
+        if launchServicesRecord == 0 {
+            return ("route.hotd0g.4097.not_registered", [installed.isEmpty ? "—" : installed])
+        }
+        if shortcutsInstalled == 0 {
+            return ("route.hotd0g.4097.no_shortcuts", [])
         }
         return ("route.hotd0g.4097.service", [])
     }
